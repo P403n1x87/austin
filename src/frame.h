@@ -23,6 +23,7 @@
 #pragma once
 
 #include "cache.h"
+#include "code_ident.h"
 #include "error.h"
 #include "events.h"
 #include "py_proc.h"
@@ -37,6 +38,7 @@ typedef struct {
     unsigned int     line_end;
     unsigned int     column;
     unsigned int     column_end;
+    code_ident_t     code_ident;
 } frame_t;
 
 typedef struct {
@@ -65,6 +67,7 @@ frame_new(
     frame->line_end   = line_end;
     frame->column     = column;
     frame->column_end = column_end;
+    frame->code_ident = (code_ident_t){0};
 
     return frame;
 }
@@ -114,7 +117,16 @@ _frame_remote(py_proc_t* py_proc, raddr_t code_raddr, int lasti) {
     V_DESC(py_proc->py_v);
 
     code_t* code = lru_cache__maybe_hit(py_proc->code_cache, (key_dt)code_raddr);
-    if (!isvalid(code)) {
+
+    // A volatile code object might have been freed and its address reused.
+    if (isvalid(code)
+        && _code__is_recycled(py_proc, code_raddr, &code->ident, code->filename->value, code->scope->value)) {
+        log_d("Code object at %p was recycled, refreshing its cached data", code_raddr);
+        code = _code_remote(py_proc, code_raddr);
+        if (!isvalid(code))
+            FAIL_PTR;
+        lru_cache__replace(py_proc->code_cache, (key_dt)code_raddr, code);
+    } else if (!isvalid(code)) {
         code = _code_remote(py_proc, code_raddr);
         if (!isvalid(code))
             FAIL_PTR;
@@ -215,7 +227,10 @@ _frame_remote(py_proc_t* py_proc, raddr_t code_raddr, int lasti) {
         }
     }
 
-    return frame_new(
-        py_frame_key(code_raddr, lasti), code->filename, code->scope, lineno, line_end, column, column_end
-    );
+    frame_t* frame
+        = frame_new(py_frame_key(code_raddr, lasti), code->filename, code->scope, lineno, line_end, column, column_end);
+    if (isvalid(frame))
+        frame->code_ident = code->ident;
+
+    return frame;
 }
