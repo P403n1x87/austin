@@ -222,10 +222,10 @@ copy_memory_chunks(proc_ref_t proc_ref, mem_chunk_t* chunks, int n) {
     }
 
     ssize_t result = process_vm_readv(proc_ref, local, n, remote, n, 0);
-    if (result != total) {
+    if (result != total) { // GCOV_EXCL_START
         set_error(MEMCOPY, "Cannot copy remote memory");
         FAIL;
-    }
+    } // GCOV_EXCL_STOP
 
     SUCCESS;
 #else

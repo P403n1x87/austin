@@ -1,3 +1,4 @@
+from ctypes import CFUNCTYPE
 from ctypes import c_void_p
 from test.cunit import C
 from test.cunit.cache import Chain
@@ -104,6 +105,37 @@ def test_lru_cache():
 
     c.store(100, C.malloc(8))
     assert c.maybe_hit(50) is NULL
+
+
+def test_lru_cache_replace():
+    freed = []
+
+    @CFUNCTYPE(None, c_void_p)
+    def dealloc(value):
+        freed.append(value)
+        C.free(value)
+
+    c = LruCache(10, dealloc)
+
+    # Replacing a key that is not cached stores the value.
+    old = C.malloc(8)
+    c.replace(42, old)
+    assert c.maybe_hit(42) == old
+
+    # Replacing with the same value keeps it.
+    c.replace(42, old)
+    assert c.maybe_hit(42) == old
+    assert not freed
+
+    # Replacing with a new value deallocates the old one.
+    new = C.malloc(8)
+    c.replace(42, new)
+    assert c.maybe_hit(42) == new
+    assert freed == [old]
+
+    # Destroy the cache while the deallocator is still alive.
+    del c
+    assert freed == [old, new]
 
 
 def test_lru_cache_expand():

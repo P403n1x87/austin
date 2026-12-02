@@ -229,7 +229,7 @@ _frame_remote(py_proc_t* py_proc, raddr_t code_raddr, int lasti) {
 
     frame_t* frame
         = frame_new(py_frame_key(code_raddr, lasti), code->filename, code->scope, lineno, line_end, column, column_end);
-    if (isvalid(frame))
+    if (isvalid(frame)) // GCOV_EXCL_BR_LINE
         frame->code_ident = code->ident;
 
     return frame;

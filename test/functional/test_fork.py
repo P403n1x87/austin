@@ -261,15 +261,32 @@ def test_qualnames(py, austin):
     assert has_frame(result.samples, "qualnames.py", "Bar.run")
 
 
+@pytest.mark.parametrize(
+    "prefix,width",
+    [
+        ("gen_", 4),
+        # Long names are compared by their tail, and unpadded numbers make
+        # recycled names change length.
+        ("gen_" + "x" * 300 + "_", 0),
+    ],
+    ids=["short", "long"],
+)
 @variants
 @allpythons()
-def test_fork_volatile_code(py, austin):
+def test_fork_volatile_code(py, austin, prefix, width):
     # Module and class bodies are freed once they have run, and new ones are
     # likely to reuse their addresses. Check that frames for recycled code
     # objects are not reported with the names of the ones they replaced.
     n = 50
     result = austin(
-        "-i", "1ms", *python(py), target("volatile_code.py"), str(n), "0.02"
+        "-i",
+        "1ms",
+        *python(py),
+        target("volatile_code.py"),
+        str(n),
+        "0.02",
+        prefix,
+        str(width),
     )
     assert version_in(py, result.stderr or result.stdout), (
         result.stderr or result.stdout
@@ -287,10 +304,10 @@ def test_fork_volatile_code(py, austin):
         bad = False
         for frame in sample.frames:
             filename = Path(frame.filename).name
-            if not (filename.startswith("gen_") and filename.endswith(".py")):
+            if not (filename.startswith(prefix) and filename.endswith(".py")):
                 continue
-            gen.append((filename, frame.function))
-            file_id = filename[4:-3]
+            gen.append((filename[-20:], frame.function))
+            file_id = filename.removeprefix(prefix).removesuffix(".py")
             if frame.function == "<module>":
                 ids.add(file_id)
             elif frame.function.startswith("C_"):

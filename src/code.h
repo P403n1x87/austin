@@ -72,7 +72,7 @@ _code__ident(python_v* py_v, void* code) {
         _CODE_IDENT_MIX(*(uint32_t*)((char*)code + o_version));
     }
 #undef _CODE_IDENT_MIX
-    return ident ? ident : 1; // 0 means "no identity"
+    return ident ? ident : 1; // 0 means "no identity" GCOV_EXCL_BR_LINE
 }
 
 // 3.14+ invalidates the caches on code object generation changes instead.
@@ -86,7 +86,7 @@ _code__ident(python_v* py_v, void* code) {
 // these are validated on cache hits, as checking every frame is too costly.
 static inline bool
 _code__is_volatile(python_v* py_v, void* code) {
-    return code_cache_needs_validation() && py_v->py_code.o_flags
+    return code_cache_needs_validation() && py_v->py_code.o_flags // GCOV_EXCL_BR_LINE
         && !(V_FIELD_PTR(int, code, py_code, o_flags) & CO_OPTIMIZED);
 }
 
@@ -180,10 +180,11 @@ _code__is_recycled(
         n += _code__string_chunks(&chunks[n], ident->scope, scope, &scope_local);
     }
 
-    if (fail(copy_memory_chunks(py_proc->ref, chunks, n)))
+    if (fail(copy_memory_chunks(py_proc->ref, chunks, n))) { // GCOV_EXCL_START
         // If the code object can be read, then its strings can too, unless
         // they are not the ones we cached.
         return check_strings;
+    } // GCOV_EXCL_STOP
 
     if (_code__ident(py_v, code) != ident->hash)
         return true;
@@ -267,10 +268,10 @@ _code__cached_string(py_proc_t* py_proc, key_dt key, char* value) {
     }
 
     string = cached_string_new(key, value);
-    if (!isvalid(string)) {
+    if (!isvalid(string)) { // GCOV_EXCL_START
         free(value);
         FAIL_PTR;
-    }
+    } // GCOV_EXCL_STOP
     lru_cache__store(cache, key, string);
 
     event_handler__emit_new_string(string);
@@ -296,9 +297,9 @@ _code_remote(py_proc_t* py_proc, raddr_t code_raddr) {
         FAIL_PTR;
     }
     cached_string_t* filename = _code__cached_string(py_proc, py_string_key(code, o_filename), filename_value);
-    if (!isvalid(filename)) {
+    if (!isvalid(filename)) { // GCOV_EXCL_START
         FAIL_PTR;
-    }
+    } // GCOV_EXCL_STOP
 
     // Get the function name from the code object
     char* scope_value = V_MIN(3, 11) ? _code__get_qualname(&code, pref, py_v) : _code__get_name(&code, pref, py_v);
@@ -308,9 +309,9 @@ _code_remote(py_proc_t* py_proc, raddr_t code_raddr) {
     cached_string_t* scope = _code__cached_string(
         py_proc, V_MIN(3, 11) ? py_string_key(code, o_qualname) : py_string_key(code, o_name), scope_value
     );
-    if (!isvalid(scope)) {
+    if (!isvalid(scope)) { // GCOV_EXCL_START
         FAIL_PTR;
-    }
+    } // GCOV_EXCL_STOP
 
     // Get the code location table from the code object
     ssize_t      len    = 0;
@@ -325,7 +326,7 @@ _code_remote(py_proc_t* py_proc, raddr_t code_raddr) {
         (key_dt)code_raddr, filename, scope, lnotab, len, V_FIELD(unsigned int, code, py_code, o_firstlineno),
         co_tlbc_raddr
     );
-    if (isvalid(result)) {
+    if (isvalid(result)) { // GCOV_EXCL_BR_LINE
         result->ident = (code_ident_t){
             .hash     = _code__ident(py_v, code),
             .filename = V_FIELD(raddr_t, code, py_code, o_filename),
