@@ -23,7 +23,7 @@
 #pragma once
 
 #include "cache.h"
-#include "code_ident.h"
+#include "code.h"
 #include "error.h"
 #include "events.h"
 #include "py_proc.h"
@@ -86,7 +86,6 @@ frame__destroy(frame_t* self) {
 #define PYSTACK_REPEAT_MAGIC ((void*)0xB4)
 #define EVAL_FRAME_MAGIC     ((void*)0xEF)
 
-#include "code.h"
 #include "mojo.h"
 #include "py_proc.h"
 

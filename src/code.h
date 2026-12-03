@@ -25,11 +25,22 @@
 #include <string.h>
 
 #include "cache.h"
-#include "code_ident.h"
+#include "events.h"
 #include "py_proc.h"
 #include "py_string.h"
 #include "timing.h"
 #include "version.h"
+
+// What is needed to tell whether the code object at a cached remote address is
+// still the one that was cached, or a new one that has reused its memory.
+typedef struct {
+    uint64_t       hash;               // see _code__ident; 0 means "no identity"
+    raddr_t        filename;           // remote address of co_filename
+    raddr_t        scope;              // remote address of co_qualname (3.11+) or co_name
+    bool           is_volatile;        // see _code__is_volatile
+    bool           check_strings;      // compare the strings' contents too (3.10/3.11)
+    microseconds_t strings_checked_at; // when the strings were last compared
+} code_ident_t;
 
 typedef unsigned char* line_table_t;
 
