@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld_images.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
