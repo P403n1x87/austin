@@ -39,6 +39,7 @@
 #include <windows.h>
 
 #include "../logging.h"
+#include "addr2line.h"
 
 // ---------------------------------------------------------------------------
 // x64 GP register indices (PE unwind encoding)

@@ -31,6 +31,9 @@
 
 #pragma once
 
+// Must come before the other Windows headers, which rely on its types.
+#include <windows.h>
+
 #include <dbghelp.h>
 #include <psapi.h>
 
