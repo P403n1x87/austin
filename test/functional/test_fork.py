@@ -261,6 +261,82 @@ def test_qualnames(py, austin):
     assert has_frame(result.samples, "qualnames.py", "Bar.run")
 
 
+@pytest.mark.parametrize(
+    "prefix,width",
+    [
+        ("gen_", 4),
+        # Long names are compared by their tail, and unpadded numbers make
+        # recycled names change length.
+        ("gen_" + "x" * 300 + "_", 0),
+    ],
+    ids=["short", "long"],
+)
+@variants
+@allpythons()
+def test_fork_volatile_code(py, austin, prefix, width):
+    # Module and class bodies are freed once they have run, and new ones are
+    # likely to reuse their addresses. Check that frames for recycled code
+    # objects are not reported with the names of the ones they replaced.
+    n = 50
+    result = austin(
+        "-i",
+        "1ms",
+        *python(py),
+        target("volatile_code.py"),
+        str(n),
+        "0.02",
+        prefix,
+        str(width),
+    )
+    assert version_in(py, result.stderr or result.stdout), (
+        result.stderr or result.stdout
+    )
+
+    seen = set()
+    total = 0
+    mismatches = []
+    for sample in result.samples:
+        if not sample.frames:
+            continue
+
+        ids = set()
+        gen = []
+        bad = False
+        for frame in sample.frames:
+            filename = Path(frame.filename).name
+            if not (filename.startswith(prefix) and filename.endswith(".py")):
+                continue
+            gen.append((filename[-20:], frame.function))
+            file_id = filename.removeprefix(prefix).removesuffix(".py")
+            if frame.function == "<module>":
+                ids.add(file_id)
+            elif frame.function.startswith("C_"):
+                ids.add(frame.function[2:])
+                bad |= frame.function[2:] != file_id
+
+        if not ids:
+            continue
+
+        total += 1
+        if bad or len(ids) > 1:
+            mismatches.append(gen)
+        seen |= ids
+
+    # The odd sample might be taken while the stack is changing, and before
+    # 3.12 a recycled entry might be reported with its old names until its
+    # strings are next checked (see CODE_STRING_CHECK_PERIOD), which is much
+    # shorter than an iteration. Entries that stay stale cause many more.
+    assert len(mismatches) <= total * 15 // 100, (
+        len(mismatches),
+        total,
+        mismatches[:5],
+    )
+
+    # Guard against stale entries that are consistently wrong, e.g. always
+    # reporting the first generated module.
+    assert len(seen) > n // 2, (len(seen), total, result.metadata)
+
+
 @allpythons()
 def test_fork_thread_names(py):
     result = austin("-i", "1ms", *python(py), target("target34.py"))
