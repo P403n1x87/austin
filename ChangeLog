@@ -3,6 +3,9 @@
   Bugfix: fixed frames being reported with the wrong function or file name on
   CPython 3.13 and earlier.
 
+  Bugfix: fixed non-ASCII file, function, thread and task names being reported
+  as empty or wrong, or frames with such names being dropped entirely.
+
 
 2026-10-27 v4.1.0
 

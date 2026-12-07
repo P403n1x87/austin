@@ -337,6 +337,35 @@ def test_fork_volatile_code(py, austin, prefix, width):
     assert len(seen) > n // 2, (len(seen), total, result.metadata)
 
 
+@variants
+@allpythons()
+def test_fork_non_ascii_names(py, austin):
+    # The names in the target cover every kind of str object: latin-1 (1 byte
+    # per character), UCS-2 (2 bytes) and UCS-4 (4 bytes, the file name).
+    result = austin("-i", "1ms", *python(py), target("non_ascii.py"))
+    assert version_in(py, result.stderr or result.stdout), (
+        result.stderr or result.stdout
+    )
+
+    # Python 3.10 has no co_qualname, so methods are reported by name only.
+    has_qualnames = tuple(int(_) for _ in py.rstrip("t").split(".")) >= (3, 11)
+    method = "Clé.método" if has_qualnames else "método"
+
+    names = {
+        (Path(f.filename).name, f.function)
+        for s in result.samples
+        for f in (s.frames or ())
+    }
+    for function in ("función", "函数", method):
+        assert has_frame(result.samples, "módulo_函数_🐍.py", function), sorted(names)
+
+    # Lone surrogates can't be encoded as UTF-8, so they become U+FFFD.
+    assert has_frame(result.samples, "bad_�.py", "reemplazo"), sorted(names)
+
+    ts = {thread for _, thread, _ in threads(result.samples)}
+    assert "hilo_ñ" in ts, ts
+
+
 @allpythons()
 def test_fork_thread_names(py):
     result = austin("-i", "1ms", *python(py), target("target34.py"))
