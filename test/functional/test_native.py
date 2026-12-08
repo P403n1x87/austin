@@ -24,6 +24,7 @@ import platform
 import shutil
 import subprocess
 from functools import lru_cache
+from pathlib import Path
 from test.utils import allpythons
 from test.utils import austin
 from test.utils import has_frame
@@ -128,7 +129,8 @@ def _python_has_Py_RunMain_symbol(py: str) -> bool:
 def has_native_frame(samples, function=None, filename_contains=None):
     """Check whether any sample contains a native (non-Python) frame."""
     for sample in samples:
-        for frame in sample.frames:
+        # Samples can have no frames at all, e.g. if they couldn't be taken.
+        for frame in sample.frames or ():
             if frame.line != 0:
                 # Python frames always have a line number; skip them.
                 continue
@@ -184,10 +186,10 @@ def test_native_interleaved(py, save_mojo):
 
     found_interleaved = False
     for sample in result.samples:
-        has_py = any(frame.line != 0 for frame in sample.frames)
+        frames = sample.frames or ()
+        has_py = any(frame.line != 0 for frame in frames)
         has_nat = any(
-            frame.line == 0 and "python" in frame.filename.lower()
-            for frame in sample.frames
+            frame.line == 0 and "python" in frame.filename.lower() for frame in frames
         )
         if has_py and has_nat:
             found_interleaved = True
@@ -196,6 +198,55 @@ def test_native_interleaved(py, save_mojo):
     assert (
         found_interleaved
     ), "Expected at least one sample with both Python and native frames interleaved"
+
+
+# CPython's own entry points for the main thread, and for the threads it starts.
+_PYTHON_ENTRY_POINTS = {"Py_BytesMain", "Py_RunMain", "pythread_wrapper", "thread_run"}
+
+
+def _reaches_python_entry_point(frames) -> bool:
+    """Whether a native stack goes down to the interpreter's entry point.
+
+    The frame must come from the interpreter itself, i.e. libpython or a
+    statically linked python executable, so that a function of the same name
+    from another module doesn't count. Names in libc aren't used, as they are
+    often unknown, e.g. in a libc without a full symbol table.
+    """
+    return any(
+        f.function in _PYTHON_ENTRY_POINTS and "python" in Path(f.filename).name
+        for f in frames
+    )
+
+
+@allpythons()
+@pytest.mark.skipif(not _IS_LINUX, reason="Linux-specific regression test")
+def test_native_stacks_reach_python(py, save_mojo):
+    """The native walk must not stop short of the Python frames.
+
+    The target's threads always run Python code, so a sample from one of them
+    with no Python frames, whose native stack doesn't go down to the
+    interpreter's entry point, comes from a walk that gave up early, e.g.
+    because a frame that doesn't save the frame pointer made the walk lose it.
+    The Python frames are then dropped, as they can only be placed at the eval
+    loop's frame.
+    """
+    result = austin("-n", "-i", "1ms", *python(py), target("target34.py"))
+    save_mojo(result.stdout)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+    python_thread_samples = [s for s in result.samples if s.iid != -1]
+    truncated = [
+        s
+        for s in python_thread_samples
+        if not any(f.line != 0 for f in s.frames or ())
+        and not _reaches_python_entry_point(s.frames or ())
+    ]
+
+    assert len(truncated) <= len(python_thread_samples) * 5 // 100, (
+        len(truncated),
+        len(python_thread_samples),
+        [[f.function for f in s.frames or ()] for s in truncated[:5]],
+    )
 
 
 @requires_sudo
@@ -308,5 +359,5 @@ def test_native_non_python_thread(py, native_ext):
         if not sample.thread.startswith("Native-"):
             continue
         assert all(
-            frame.line == 0 for frame in sample.frames
+            frame.line == 0 for frame in sample.frames or ()
         ), f"Expected only native frames for {sample.thread}, got: {sample.frames}"
