@@ -146,41 +146,6 @@ _py_asyncio__task_identity(py_proc_t* self, raddr_t addr) {
 } // _py_asyncio__task_identity
 
 // ----------------------------------------------------------------------------
-static void
-_py_asyncio__emit_waiter_set(py_proc_t* self, raddr_t task_addr, uintptr_t task_id, raddr_t set_addr) {
-    py_set_t set = {0};
-    if (!py_set__read(self->ref, set_addr, self->py_v, &set)) { // GCOV_EXCL_START
-        log_d("Cannot read waiter set for task at %p", task_addr);
-        return;
-    } // GCOV_EXCL_STOP
-
-    if (!py_set__is_valid(&set)) { // GCOV_EXCL_START
-        log_d("Invalid waiter set for task at %p (corrupted remote memory); skipping", task_addr);
-        return;
-    } // GCOV_EXCL_STOP
-
-    py_set_iter_t it = {0};
-    raddr_t       key;
-    size_t        emitted = 0;
-    while (py_set__next(self->ref, &set, &it, &key)) {
-        // A waiter that can't be tracked has no id to refer to. It mustn't go
-        // out as 0 either, which would mean the task has no waiters at all.
-        uintptr_t waiter_id = _py_asyncio__task_identity(self, key);
-        if (waiter_id == 0) // GCOV_EXCL_LINE
-            continue;       // GCOV_EXCL_LINE
-        event_handler__emit_task_waiter(task_id, waiter_id);
-        emitted++;
-    }
-
-    if (it.seen < set.used)
-        log_d("Torn read while walking waiter set for task at %p", task_addr);
-    // asyncio keeps the set once a task has had several waiters, so it can
-    // also be empty: the task has no waiters, as when there is no set at all.
-    else if (emitted == 0)
-        event_handler__emit_task_waiter(task_id, 0);
-} // _py_asyncio__emit_waiter_set
-
-// ----------------------------------------------------------------------------
 // Cheap fingerprint of task_awaited_by -- the waiter itself in the
 // single-waiter case, or a fold of the set's table/mask/used triple
 // otherwise. Any add/remove/replace changes it.
@@ -198,6 +163,213 @@ _py_asyncio__waiter_fingerprint(py_proc_t* self, raddr_t awaited_by, bool is_set
 
     return ((uintptr_t)set.table << 2) ^ ((uintptr_t)set.mask << 1) ^ (uintptr_t)set.used;
 } // _py_asyncio__waiter_fingerprint
+
+// ----------------------------------------------------------------------------
+// Waiter resolution.
+//
+// Since CPython 3.14.11 and 3.15.3, a waiter can be a Future (gather(),
+// shield(), as_completed()), so resolve it to the tasks awaiting it. Futures
+// share FutureObj_HEAD with Tasks, so the task_object offsets apply.
+
+// Safety valves against a corrupted or cyclic waiter graph: real chains of
+// Futures are one or two hops long, and a task has a handful of waiters.
+#define MAX_WAITER_FUTURE_DEPTH 16
+#define MAX_RESOLVED_WAITERS    64
+#define MAX_WAITER_FUTURE_READS 64 // Futures read per task, cache hits aside
+
+#define FNV_OFFSET_BASIS 14695981039346656037ull
+#define FNV_MIX(h, v)    (((h) ^ (uint64_t)(uintptr_t)(v)) * 1099511628211ull)
+
+typedef struct {
+    raddr_t      tasks[MAX_RESOLVED_WAITERS];
+    size_t       n;
+    uint64_t     fp;         // fold of the awaited_by fingerprints of every Future met
+    unsigned int reads_left; // Futures that may still be read
+    bool         via_future; // whether any waiter was a Future
+    bool         torn;       // whether some Future's waiters couldn't be read
+    bool         partial;    // whether some waiters were left out
+} py_asyncio_waiters_t;
+
+static void
+_py_asyncio__resolve_waiters(py_proc_t* self, raddr_t awaited_by, bool is_set, int depth, py_asyncio_waiters_t* out);
+
+static void
+_py_asyncio__add_waiter_task(py_asyncio_waiters_t* out, raddr_t task) {
+    for (size_t i = 0; i < out->n; i++)
+        if (out->tasks[i] == task)
+            return;
+    if (out->n < MAX_RESOLVED_WAITERS) // GCOV_EXCL_BR_LINE
+        out->tasks[out->n++] = task;
+} // _py_asyncio__add_waiter_task
+
+static inline future_cache_entry_t*
+_py_asyncio__future_cache_slot(task_tracker_t* tracker, raddr_t future) {
+    uintptr_t addr = (uintptr_t)future;
+    return &tracker->futures[((addr >> 4) ^ (addr >> 12)) & (FUTURE_CACHE_SIZE - 1)];
+} // _py_asyncio__future_cache_slot
+
+// Resolve a Future waiter that isn't in the cache, and cache it into `cached`.
+static void
+_py_asyncio__resolve_future(
+    py_proc_t* self, raddr_t future, future_cache_entry_t* cached, int depth, py_asyncio_waiters_t* out
+) {
+    if (depth >= MAX_WAITER_FUTURE_DEPTH || out->reads_left == 0) { // GCOV_EXCL_START
+        out->partial = true;
+        return;
+    } // GCOV_EXCL_STOP
+    out->reads_left--;
+
+    raddr_t awaited_by     = NULL;
+    char    awaited_by_set = 0;
+    if (fail(copy_asyncio_field(self, task_object, task_awaited_by, future, awaited_by))
+        || fail(
+            copy_asyncio_field(self, task_object, task_awaited_by_is_set, future, awaited_by_set)
+        )) { // GCOV_EXCL_START
+        out->torn = true;
+        return;
+    } // GCOV_EXCL_STOP
+
+    // Resolve the Future on its own, so that the result can be cached. Its
+    // fingerprint covers its waiters, so that their changing changes the
+    // task's fingerprint too.
+    py_asyncio_waiters_t sub = {
+        .fp
+        = FNV_MIX(FNV_MIX(FNV_OFFSET_BASIS, future), _py_asyncio__waiter_fingerprint(self, awaited_by, awaited_by_set)),
+        .reads_left = out->reads_left,
+        .via_future = true,
+    };
+    _py_asyncio__resolve_waiters(self, awaited_by, awaited_by_set, depth + 1, &sub);
+
+    out->reads_left  = sub.reads_left;
+    out->torn       |= sub.torn;
+    out->partial    |= sub.partial;
+    out->fp          = FNV_MIX(out->fp, sub.fp);
+    for (size_t i = 0; i < sub.n; i++)
+        _py_asyncio__add_waiter_task(out, sub.tasks[i]);
+
+    // Only a complete result can stand in for walking the Future again.
+    if (sub.torn || sub.partial || sub.n > FUTURE_CACHE_TASKS) // GCOV_EXCL_BR_LINE
+        return;
+    cached->future = (uintptr_t)future;
+    cached->gen    = self->task_tracker->sample_gen;
+    cached->fp     = sub.fp;
+    cached->n      = (unsigned int)sub.n;
+    for (size_t i = 0; i < sub.n; i++)
+        cached->tasks[i] = (uintptr_t)sub.tasks[i];
+} // _py_asyncio__resolve_future
+
+static void
+_py_asyncio__resolve_waiter(py_proc_t* self, raddr_t waiter, int depth, py_asyncio_waiters_t* out) {
+    if (!_is_plausible_ptr(waiter)) // GCOV_EXCL_LINE
+        return;                     // GCOV_EXCL_LINE
+
+    // A Future already resolved this sweep, e.g. the one gather() returns,
+    // which all its children wait on, is known without reading anything.
+    task_tracker_t*       tracker = self->task_tracker;
+    future_cache_entry_t* cached  = _py_asyncio__future_cache_slot(tracker, waiter);
+    if (cached->future == (uintptr_t)waiter && cached->gen == tracker->sample_gen) {
+        out->via_future = true;
+        out->fp         = FNV_MIX(out->fp, cached->fp);
+        for (unsigned int i = 0; i < cached->n; i++)
+            _py_asyncio__add_waiter_task(out, (raddr_t)cached->tasks[i]);
+        return;
+    }
+
+    // A waiter whose kind can't be read is taken for a task, which is what
+    // waiters were before plain Futures could be.
+    char is_task = 1;
+    (void)copy_asyncio_field(self, task_object, task_is_task, waiter, is_task);
+
+    if (is_task) {
+        _py_asyncio__add_waiter_task(out, waiter);
+        return;
+    }
+
+    out->via_future = true;
+    _py_asyncio__resolve_future(self, waiter, cached, depth, out);
+} // _py_asyncio__resolve_waiter
+
+static void
+_py_asyncio__resolve_waiters(py_proc_t* self, raddr_t awaited_by, bool is_set, int depth, py_asyncio_waiters_t* out) {
+    if (!isvalid(awaited_by))
+        return;
+
+    if (!is_set) {
+        _py_asyncio__resolve_waiter(self, awaited_by, depth, out);
+        return;
+    }
+
+    py_set_t set = {0};
+    if (!py_set__read(self->ref, awaited_by, self->py_v, &set)) { // GCOV_EXCL_START
+        log_d("Cannot read waiter set at %p", awaited_by);
+        return;
+    } // GCOV_EXCL_STOP
+
+    if (!py_set__is_valid(&set)) { // GCOV_EXCL_START
+        log_d("Invalid waiter set at %p (corrupted remote memory); skipping", awaited_by);
+        return;
+    } // GCOV_EXCL_STOP
+
+    py_set_iter_t it = {0};
+    raddr_t       key;
+    while (py_set__next(self->ref, &set, &it, &key))
+        _py_asyncio__resolve_waiter(self, key, depth, out);
+
+    if (it.seen < set.used) {
+        log_d("Torn read while walking waiter set at %p", awaited_by);
+        out->partial = true;
+    }
+} // _py_asyncio__resolve_waiters
+
+// ----------------------------------------------------------------------------
+// Emit the task's waiter edges, as resolved to tasks, if they have changed
+// since last seen.
+static void
+_py_asyncio__emit_waiters(
+    py_proc_t* self, task_tracker_entry_t* entry, uintptr_t task_id, raddr_t awaited_by, bool is_set
+) {
+    uintptr_t own_fp = _py_asyncio__waiter_fingerprint(self, awaited_by, is_set);
+
+    // Nothing to do if the task's own waiters are the same, unless they were
+    // resolved through a Future, whose waiters may have changed since.
+    if (own_fp == entry->waiter_fp && !entry->waiter_via_future)
+        return;
+
+    py_asyncio_waiters_t waiters = {.fp = FNV_OFFSET_BASIS, .reads_left = MAX_WAITER_FUTURE_READS};
+    _py_asyncio__resolve_waiters(self, awaited_by, is_set, 0, &waiters);
+
+    // Try again next time rather than report a part of the waiters.
+    if (waiters.torn) { // GCOV_EXCL_START
+        entry->waiter_via_future = true;
+        return;
+    } // GCOV_EXCL_STOP
+
+    uintptr_t fp = waiters.via_future ? (own_fp ^ (uintptr_t)(waiters.fp ^ (waiters.fp >> 32))) | 1 : own_fp;
+
+    entry->waiter_via_future = waiters.via_future;
+    if (fp == entry->waiter_fp)
+        return;
+    entry->waiter_fp = fp;
+
+    size_t emitted = 0;
+    for (size_t i = 0; i < waiters.n; i++) {
+        // A waiter that can't be tracked has no id to refer to. It mustn't go
+        // out as 0 either, which would mean the task has no waiters at all.
+        uintptr_t waiter_id = _py_asyncio__task_identity(self, waiters.tasks[i]);
+        if (waiter_id == 0) // GCOV_EXCL_LINE
+            continue;       // GCOV_EXCL_LINE
+        event_handler__emit_task_waiter(task_id, waiter_id);
+        emitted++;
+    }
+
+    // The task has no waiters (any more), or none that is a task: 0 stands
+    // for no task. A waiter may well still be alive (e.g. asyncio.wait()
+    // timing out), so readers can't infer this from it going away. asyncio
+    // also keeps the set once a task has had several waiters, so it can be
+    // empty too. A set only walked in part says nothing of the sort though.
+    if (emitted == 0 && !waiters.partial)
+        event_handler__emit_task_waiter(task_id, 0);
+} // _py_asyncio__emit_waiters
 
 // ----------------------------------------------------------------------------
 // Resolve a task's name (TaskObj.task_name, a plain str -- no
@@ -574,7 +746,8 @@ _py_asyncio__emit_task(py_proc_t* self, py_thread_t* thread, raddr_t task_addr) 
     } // GCOV_EXCL_STOP
 
     // ---- waiter edges: only re-emit the (possibly multi-edge) waiter set
-    // when its cheap fingerprint has changed since last seen. ----
+    // when its cheap fingerprint has changed since last seen (see
+    // _py_asyncio__emit_waiters). ----
     raddr_t awaited_by     = NULL;
     char    awaited_by_set = 0;
     bool    waiter_read_ok = false;
@@ -588,25 +761,8 @@ _py_asyncio__emit_task(py_proc_t* self, py_thread_t* thread, raddr_t task_addr) 
             = success(copy_asyncio_field(self, task_object, task_awaited_by, task_addr, awaited_by))
            && success(copy_asyncio_field(self, task_object, task_awaited_by_is_set, task_addr, awaited_by_set));
     }
-    if (waiter_read_ok) {
-        uintptr_t fp = _py_asyncio__waiter_fingerprint(self, awaited_by, awaited_by_set);
-
-        if (fp != entry->waiter_fp) {
-            entry->waiter_fp = fp;
-
-            if (isvalid(awaited_by)) {
-                if (awaited_by_set)
-                    _py_asyncio__emit_waiter_set(self, task_addr, task_id, awaited_by);
-                else
-                    event_handler__emit_task_waiter(task_id, _py_asyncio__task_identity(self, awaited_by));
-            } else {
-                // The task has lost its last waiter: 0 stands for no task. The
-                // waiter may well still be alive (e.g. asyncio.wait() timing
-                // out), so readers can't infer this from it going away.
-                event_handler__emit_task_waiter(task_id, 0);
-            }
-        }
-    }
+    if (waiter_read_ok)
+        _py_asyncio__emit_waiters(self, entry, task_id, awaited_by, awaited_by_set);
 } // _py_asyncio__emit_task
 
 // ----------------------------------------------------------------------------

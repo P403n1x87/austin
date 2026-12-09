@@ -25,7 +25,7 @@
 # task_awaited_by as a plain reference when it has one waiter, but switches
 # to a set once a second, distinct task starts awaiting it too -- this is
 # the only way to exercise Austin's waiter-SET walk (py_set.h /
-# _py_asyncio__emit_waiter_set), as opposed to the single-waiter fast path
+# _py_asyncio__resolve_waiters), as opposed to the single-waiter fast path
 # every other asyncio test target exercises.
 
 import asyncio

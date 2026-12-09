@@ -10,6 +10,10 @@
   adding bogus frames to some stacks, and reporting some native frames with the
   name of an unrelated function.
 
+  Bugfix: fixed asyncio tasks awaited through asyncio.gather(), asyncio.shield()
+  or asyncio.as_completed() missing from the task tree on CPython 3.14.11, 3.15.3
+  and later.
+
 
 2026-10-27 v4.1.0
 
