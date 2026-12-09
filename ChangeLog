@@ -6,6 +6,10 @@
   Bugfix: fixed non-ASCII file, function, thread and task names being reported
   as empty or wrong, or frames with such names being dropped entirely.
 
+  Bugfix: fixed native mode on Linux losing the Python frames of many samples,
+  adding bogus frames to some stacks, and reporting some native frames with the
+  name of an unrelated function.
+
 
 2026-10-27 v4.1.0
 

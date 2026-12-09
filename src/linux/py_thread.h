@@ -499,9 +499,10 @@ struct user_pt_regs {
 #define _STRIP_PAC(addr) ((uintptr_t)(addr))
 #endif
 
-// Capture PC, frame-pointer, and stack-pointer for a ptrace-stopped thread.
+// Capture PC, frame-pointer, stack-pointer and, on aarch64, link register for a
+// ptrace-stopped thread.
 static inline int
-_capture_regs(pid_t tid, uintptr_t* pc_out, uintptr_t* fp_out, uintptr_t* sp_out) {
+_capture_regs(pid_t tid, uintptr_t* pc_out, uintptr_t* fp_out, uintptr_t* sp_out, uintptr_t* lr_out) {
 #if defined(__x86_64__)
     struct user_regs_struct regs;
     struct iovec            iov = {.iov_base = &regs, .iov_len = sizeof(regs)};
@@ -510,6 +511,7 @@ _capture_regs(pid_t tid, uintptr_t* pc_out, uintptr_t* fp_out, uintptr_t* sp_out
     *pc_out = (uintptr_t)regs.rip;
     *fp_out = (uintptr_t)regs.rbp;
     *sp_out = (uintptr_t)regs.rsp;
+    *lr_out = 0; // call pushes the return address on x86-64
 #elif defined(__aarch64__)
     struct user_pt_regs regs;
     struct iovec        iov = {.iov_base = &regs, .iov_len = sizeof(regs)};
@@ -518,6 +520,7 @@ _capture_regs(pid_t tid, uintptr_t* pc_out, uintptr_t* fp_out, uintptr_t* sp_out
     *pc_out = (uintptr_t)regs.pc;
     *fp_out = (uintptr_t)regs.regs[29]; // x29 is the frame pointer on aarch64
     *sp_out = (uintptr_t)regs.sp;
+    *lr_out = _STRIP_PAC(regs.regs[30]); // x30 is the link register
 #endif
     SUCCESS;
 }
@@ -534,8 +537,8 @@ static inline int
 _py_thread__unwind_native_frame_stack(py_thread_t* self) {
     stack_native_reset();
 
-    uintptr_t pc = 0, fp = 0, sp = 0;
-    if (fail(_capture_regs((pid_t)self->tid, &pc, &fp, &sp))) {
+    uintptr_t pc = 0, fp = 0, sp = 0, lr = 0;
+    if (fail(_capture_regs((pid_t)self->tid, &pc, &fp, &sp, &lr))) {
         set_error(OS, "Failed to read thread registers via PTRACE_GETREGSET");
         FAIL;
     }
@@ -572,6 +575,13 @@ _py_thread__unwind_native_frame_stack(py_thread_t* self) {
         if (process_vm_readv(self->proc->pid, &local, 1, &remote, 1, 0) != _STACK_BUF_SIZE)
             _stack_buf_base = 0; // prefetch failed; fall through to per-frame reads
     }
+
+    // Only the innermost frame's pc is the thread's actual program counter;
+    // the others are return addresses (see cfi_step).
+    bool top       = true;
+    // Whether the current frame is the outermost one, i.e. the base of the
+    // stack has been reached.
+    bool outermost = false;
 
     while (!stack_native_full() && pc != 0) {
         key_dt   frame_key = (key_dt)pc;
@@ -635,6 +645,9 @@ _py_thread__unwind_native_frame_stack(py_thread_t* self) {
         } else
             stack_native_push(frame);
 
+        if (outermost)
+            break;
+
         if (use_cfi) {
             // CFI mode: use .eh_frame unwinding.  fp still holds the current
             // RBP value and is passed to cfi_step for CFA = RBP+N rules.
@@ -642,13 +655,28 @@ _py_thread__unwind_native_frame_stack(py_thread_t* self) {
             // directly from it, skipping the process_vm_readv syscall when the
             // return address falls within the prefetched page.
             if (!cfi_step(
-                    self->proc->pid, self->proc->maps_tree, &pc, &sp, &fp, _stack_buf_base ? _stack_buf : NULL,
-                    _stack_buf_base, _STACK_BUF_SIZE
+                    self->proc->pid, self->proc->maps_tree, &pc, !top, top ? lr : 0, &sp, &fp,
+                    _stack_buf_base ? _stack_buf : NULL, _stack_buf_base, _STACK_BUF_SIZE
                 ))
                 break;
-            pc = _STRIP_PAC(pc);
+            pc  = _STRIP_PAC(pc);
+            top = false;
             // Do NOT clear _stack_buf_base here: CFA grows monotonically up the
             // stack so subsequent steps are likely to land in the same page.
+            continue;
+        }
+
+        // The innermost function might not have saved its return address in a
+        // frame record yet, e.g. a leaf on aarch64 keeps it in the link
+        // register, so following the frame pointer would skip its caller. Use
+        // CFI to step out of it if possible, then go on with frame records.
+        if (top
+            && cfi_step(
+                self->proc->pid, self->proc->maps_tree, &pc, false, lr, &sp, &fp, _stack_buf_base ? _stack_buf : NULL,
+                _stack_buf_base, _STACK_BUF_SIZE
+            )) {
+            pc  = _STRIP_PAC(pc);
+            top = false;
             continue;
         }
 
@@ -666,11 +694,12 @@ _py_thread__unwind_native_frame_stack(py_thread_t* self) {
                 // process_vm_readv failed — fp may be garbage; switch to CFI.
                 use_cfi = true;
                 if (!cfi_step(
-                        self->proc->pid, self->proc->maps_tree, &pc, &sp, &fp, _stack_buf_base ? _stack_buf : NULL,
-                        _stack_buf_base, _STACK_BUF_SIZE
+                        self->proc->pid, self->proc->maps_tree, &pc, !top, top ? lr : 0, &sp, &fp,
+                        _stack_buf_base ? _stack_buf : NULL, _stack_buf_base, _STACK_BUF_SIZE
                     ))
                     break;
                 pc              = _STRIP_PAC(pc);
+                top             = false;
                 _stack_buf_base = 0; // fp-walk state was invalid; buffer may not be trustworthy
                 continue;
             }
@@ -684,17 +713,26 @@ _py_thread__unwind_native_frame_stack(py_thread_t* self) {
         if (new_fp != 0 && new_fp <= fp) {
             use_cfi = true;
             if (!cfi_step(
-                    self->proc->pid, self->proc->maps_tree, &pc, &sp, &fp, _stack_buf_base ? _stack_buf : NULL,
-                    _stack_buf_base, _STACK_BUF_SIZE
+                    self->proc->pid, self->proc->maps_tree, &pc, !top, top ? lr : 0, &sp, &fp,
+                    _stack_buf_base ? _stack_buf : NULL, _stack_buf_base, _STACK_BUF_SIZE
                 ))
                 break;
             pc              = _STRIP_PAC(pc);
+            top             = false;
             _stack_buf_base = 0; // fp-walk state was invalid; buffer may not be trustworthy
             continue;
         }
 
-        fp = new_fp;
-        pc = new_pc;
+        fp        = new_fp;
+        pc        = new_pc;
+        top       = false;
+        // A frame record with a null frame pointer ends the chain (AAPCS64,
+        // and the x86-64 SysV ABI): its return address is in the outermost
+        // frame, e.g. _start or a thread's entry point, which has no caller.
+        outermost = new_fp == 0;
+        // The frame record doesn't tell the caller's stack pointer, so it must
+        // not be used by a CFI step from here on (see cfi_step).
+        sp        = 0;
     }
 #undef _STACK_BUF_SIZE
 
