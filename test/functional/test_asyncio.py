@@ -20,6 +20,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import re
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -155,6 +156,51 @@ def test_where_asyncio_fan_in(py):
         # only partially walked (or treated as a single reference), it would
         # show up just once.
         assert out.count("shared_worker") >= 2, out
+
+
+def _task_parents(out: str) -> dict:
+    """Map each task in a -w/--where task tree to the task it is nested under
+    (None for a root), going by the column of each task's marker."""
+    parents = {}
+    path: list = []  # (column, name) of the tasks above the current line
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", out).splitlines():
+        col = line.find("🔹")
+        if col < 0:
+            continue
+        name = line[col:].removeprefix("🔹").strip()
+        while path and path[-1][0] >= col:
+            path.pop()
+        parents[name] = path[-1][1] if path else None
+        path.append((col, name))
+    return parents
+
+
+@requires_sudo
+@allpythons()
+def test_where_asyncio_waiter_futures(py):
+    """Tasks awaited through a plain Future nest under the task awaiting that
+    Future. From CPython 3.14.11 and 3.15.3, the tasks that gather(),
+    shield() and as_completed() wrap record a Future as their waiter rather
+    than the task awaiting it, which made them vanish from the tree."""
+    with run_python(py, target("target_asyncio_futures.py")) as p:
+        expected = {
+            "shielder": "<unnamed>",  # gather()
+            "collector": "<unnamed>",  # gather()
+            "shielded": "shielder",  # shield()
+            "completing-0": "collector",  # as_completed()
+            "completing-1": "collector",  # as_completed()
+        }
+        result = retry_where(
+            p.pid,
+            lambda out: all(
+                _task_parents(out).get(t) == w for t, w in expected.items()
+            ),
+        )
+        assert result.returncode == 0
+
+        parents = _task_parents(result.stdout)
+        for task, waiter in expected.items():
+            assert parents.get(task) == waiter, result.stdout
 
 
 @flaky
