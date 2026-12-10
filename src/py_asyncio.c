@@ -698,7 +698,7 @@ _py_asyncio__emit_task(py_proc_t* self, py_thread_t* thread, raddr_t task_addr) 
                 if (!entry->reported) {
                     thread_tracker_entry_t* tentry = thread_tracker__get_or_create(self->thread_tracker, thread->tid);
                     if (isvalid(tentry))
-                        tentry->top.frame = NULL;
+                        tentry->stack_hash = 0;
                 }
             } else {
                 raddr_t task_iframe = (raddr_t)((char*)coro_addr + py_v->py_gen.o_gi_iframe);
