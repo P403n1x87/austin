@@ -31,7 +31,7 @@ from test.utils import austin
 from test.utils import python
 from test.utils import requires_sudo
 from test.utils import retry_where
-from test.utils import run_python
+from test.utils import run_python_when_ready
 from test.utils import target
 
 import pytest
@@ -44,7 +44,7 @@ allpythons = partial(_allpythons, min=(3, 14))
 @requires_sudo
 @allpythons()
 def test_where_asyncio_task_tree(py):
-    with run_python(py, target("target_asyncio.py")) as p:
+    with run_python_when_ready(py, target("target_asyncio.py")) as p:
         expected = (
             "worker-0",
             "worker-1",
@@ -84,7 +84,7 @@ def test_where_asyncio_multiloop(py):
     only the first loop found was ever rendered -- every other thread's
     tasks were captured but silently dropped, not merely duplicated.
     """
-    with run_python(py, target("target_asyncio_multiloop.py")) as p:
+    with run_python_when_ready(py, target("target_asyncio_multiloop.py")) as p:
         expected = (
             "loop0-worker-0",
             "loop0-worker-1",
@@ -138,7 +138,7 @@ def test_where_asyncio_fan_in(py):
     twice (once nested under each waiter, since a fan-in can't be flattened into
     a single-parent tree) -- that duplication is the signal that both waiter
     edges from the set were actually walked and emitted."""
-    with run_python(py, target("target_asyncio_fanin.py")) as p:
+    with run_python_when_ready(py, target("target_asyncio_fanin.py")) as p:
         expected = ("shared_worker", "fan-in-0", "fan-in-1")
         result = retry_where(
             p.pid,
@@ -182,7 +182,7 @@ def test_where_asyncio_waiter_futures(py):
     Future. From CPython 3.14.11 and 3.15.3, the tasks that gather(),
     shield() and as_completed() wrap record a Future as their waiter rather
     than the task awaiting it, which made them vanish from the tree."""
-    with run_python(py, target("target_asyncio_futures.py")) as p:
+    with run_python_when_ready(py, target("target_asyncio_futures.py")) as p:
         expected = {
             "shielder": "<unnamed>",  # gather()
             "collector": "<unnamed>",  # gather()
@@ -210,7 +210,7 @@ def test_where_asyncio_orphaned_task(py):
     """A task whose owning thread died while it was still referenced shows
     up in the "Orphaned task tree" fallback section rather than being
     silently dropped."""
-    with run_python(py, target("target_asyncio_orphan.py")) as p:
+    with run_python_when_ready(py, target("target_asyncio_orphan.py")) as p:
         result = retry_where(
             p.pid, lambda out: "Orphaned task tree" in out and "stuck_worker" in out
         )

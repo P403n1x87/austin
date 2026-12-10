@@ -27,10 +27,41 @@
 # through it.
 
 import asyncio
+import socket
+import sys
+
+# When run by the test suite, the first argument is the port of a socket to
+# connect to once every task is suspended in its sleep; the target then stays
+# in that state until it is killed, instead of finishing on its own schedule
+# (see run_python_when_ready in test/utils.py). Run without arguments, it
+# behaves as a plain script.
+READY_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else None
+
+
+def notify_ready():
+    if READY_PORT is not None:
+        socket.create_connection(("127.0.0.1", READY_PORT)).close()
+
+
+HOLD = 0 if READY_PORT is None else 300
+
+# shielded_work and both completing_work tasks are the last to start, after
+# shielder and collector have already suspended on the Futures wrapping them.
+sleepers = 0
+
+
+async def sleep_then_notify(delay):
+    global sleepers
+
+    sleepers += 1
+    if sleepers == 3:
+        notify_ready()
+
+    await asyncio.sleep(delay + HOLD)
 
 
 async def shielded_work():
-    await asyncio.sleep(5)
+    await sleep_then_notify(5)
 
 
 async def shielder():
@@ -39,7 +70,7 @@ async def shielder():
 
 
 async def completing_work(n):
-    await asyncio.sleep(5 + n)
+    await sleep_then_notify(5 + n)
 
 
 async def collector():

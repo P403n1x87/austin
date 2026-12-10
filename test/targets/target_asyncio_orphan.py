@@ -27,8 +27,23 @@
 # "Orphaned task tree" fallback rendering rather than the normal per-thread one.
 
 import asyncio
+import socket
+import sys
 import threading
 import time
+
+# When run by the test suite, the first argument is the port of a socket to
+# connect to once the owning thread has exited, orphaning its task; the target
+# then stays in that state until it is killed, instead of finishing on its own
+# schedule (see run_python_when_ready in test/utils.py). Run without
+# arguments, it behaves as a plain script.
+READY_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else None
+
+
+def notify_ready():
+    if READY_PORT is not None:
+        socket.create_connection(("127.0.0.1", READY_PORT)).close()
+
 
 captured_task = None
 
@@ -51,4 +66,6 @@ if __name__ == "__main__":
     t.start()
     t.join()
 
-    time.sleep(10)
+    notify_ready()
+
+    time.sleep(10 if READY_PORT is None else 300)
