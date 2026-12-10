@@ -337,6 +337,57 @@ def test_fork_volatile_code(py, austin, prefix, width):
     assert len(seen) > n // 2, (len(seen), total, result.metadata)
 
 
+@pytest.mark.parametrize("mode", ["parent", "grandparent", "partial"])
+@variants
+@allpythons()
+def test_fork_stale_callers(py, austin, mode):
+    # A function that blocks on the same instruction is called by two callers
+    # in turns. Check that repeated stacks are not reported with the callers
+    # of an earlier call.
+    n = 30
+    result = austin(
+        "-i", "1ms", *python(py), target("stale_callers.py"), mode, str(n), "0.04"
+    )
+    assert version_in(py, result.stderr or result.stdout), (
+        result.stderr or result.stdout
+    )
+
+    # The samples of the target's only thread, in the order they were taken.
+    keys = []
+    for sample in result.samples:
+        names = {
+            f.function
+            for f in (sample.frames or ())
+            if Path(f.filename).name == "stale_callers.py"
+        }
+        callers = names & {"caller_a", "caller_b"}
+        if len(callers) == 1 and names & {"leaf", "run"}:
+            keys.append(("leaf" in names, callers.pop()))
+
+    # Enough samples for runs of at least 3 per call (austinp samples slowly).
+    counts = {k: keys.count(k) for k in set(keys)}
+    assert len(keys) >= n * 5, counts
+
+    if mode == "partial":
+        # Only caller_b calls leaf.
+        wrong = counts.get((True, "caller_a"), 0) + counts.get((False, "caller_b"), 0)
+        assert wrong <= len(keys) * 5 // 100, counts
+
+    # Each call should show up as a run of samples with its caller. Ignore the
+    # odd sample taken while the stack is changing.
+    runs = []
+    for k in keys:
+        if runs and runs[-1][0] == k:
+            runs[-1][1] += 1
+        else:
+            runs.append([k, 1])
+    calls = []
+    for k, length in runs:
+        if length >= 3 and (not calls or calls[-1] != k):
+            calls.append(k)
+    assert len(calls) >= n * 3 // 4, (len(calls), counts)
+
+
 @variants
 @allpythons()
 def test_fork_non_ascii_names(py, austin):

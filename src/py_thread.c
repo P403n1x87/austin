@@ -142,56 +142,6 @@ _py_thread__resolve_task_py_stack(py_thread_t* self) {
 }
 
 // ----------------------------------------------------------------------------
-// Read the top frame into a local buffer and extract lasti + code for the
-// repeat-detection identity check.  Handles the CFrame indirection on 3.11-3.12
-// (where self->top_frame is a CFrame, not an iframe) without using the stack
-// chunk (which may not be loaded yet at this call site).
-// Returns true on success, false if the read failed or top_frame is invalid.
-static inline bool
-_py_thread__read_top_frame_identity(py_thread_t* self, uintptr_t* out_lasti, void** out_code) {
-    V_DESC(self->proc->py_v);
-
-    V_ALLOCA(iframe, fi);
-
-    py_proc_t* proc = self->proc;
-
-    *out_lasti = LASTI_UNSET;
-    *out_code  = NULL;
-
-    if (!isvalid(self->top_frame))
-        return false;
-
-    if (V_MIN(3, 11)) {
-        raddr_t iframe_addr = self->top_frame;
-
-        if (!V_MIN(3, 13)) {
-            // 3.11-3.12: top_frame is a CFrame pointer; dereference current_frame.
-            PyCFrame cframe;
-            if (fail(copy_py(proc->ref, self->top_frame, py_cframe, cframe)))
-                return false;
-            iframe_addr = V_FIELD(raddr_t, cframe, py_cframe, o_current_frame);
-            if (!isvalid(iframe_addr))
-                return false;
-        }
-
-        if (fail(copy_py(proc->ref, iframe_addr, py_iframe, fi)))
-            return false;
-
-        *out_lasti = V_FIELD(uintptr_t, fi, py_iframe, o_prev_instr);
-        // out_code not used for >= 3.11 (code-object guard only applies to < 3.11)
-    } else {
-        PyFrameObject fr;
-        if (fail(copy_py(proc->ref, self->top_frame, py_frame, fr)))
-            return false;
-
-        *out_lasti = (uintptr_t)(unsigned int)V_FIELD(int, fr, py_frame, o_lasti);
-        *out_code  = V_FIELD(raddr_t, fr, py_frame, o_code);
-    }
-
-    return true;
-}
-
-// ----------------------------------------------------------------------------
 static inline int
 _py_thread__push_remote_frame(py_thread_t* self, raddr_t* prev) {
     PyFrameObject frame;
@@ -362,7 +312,8 @@ _py_thread__push_iframe(py_thread_t* self, raddr_t* prev) {
         _stack_chunk_count++;
 #endif
 
-        void* resolved_addr = isvalid(self->stack) ? stack_chunk__resolve(self->stack, raddr) : NULL;
+        void* resolved_addr
+            = isvalid(self->stack) ? stack_chunk__resolve(self->stack, raddr, self->proc->py_v->py_iframe.size) : NULL;
         if (isvalid(resolved_addr)) {
             return _py_thread__push_local_iframe(self, resolved_addr, prev);
         }
@@ -378,8 +329,6 @@ _py_thread__push_iframe(py_thread_t* self, raddr_t* prev) {
 // ----------------------------------------------------------------------------
 static inline int
 _py_thread__unwind_frame_stack(py_thread_t* self) {
-    V_DESC(self->proc->py_v);
-
     raddr_t prev = self->top_frame;
 
     while (isvalid(prev)) {
@@ -395,17 +344,6 @@ _py_thread__unwind_frame_stack(py_thread_t* self) {
             log_d("Circular frame reference detected");
             FAIL;
         }
-
-        // Up-stack optimisation: repeat the previous stack if the next frame
-        // matches the previous sample's top frame. Only for non-native samples.
-        if (!pargs_native && !isvalid(self->asyncio_task) && isvalid(prev) && prev == self->prev_top.frame) {
-            PyFrameObject fr;
-            if (success(copy_py(self->proc->ref, prev, py_frame, fr))
-                && (uintptr_t)(unsigned int)V_FIELD(int, fr, py_frame, o_lasti) == self->prev_top.lasti) {
-                stack_py_push_repeat();
-                SUCCESS;
-            }
-        }
     }
 
     SUCCESS;
@@ -414,10 +352,6 @@ _py_thread__unwind_frame_stack(py_thread_t* self) {
 // ----------------------------------------------------------------------------
 static inline int
 _py_thread__unwind_iframe_stack(py_thread_t* self, raddr_t iframe_raddr) {
-    V_DESC(self->proc->py_v);
-
-    V_ALLOCA(iframe, fi);
-
     raddr_t curr = iframe_raddr;
 
     while (isvalid(curr)) {
@@ -435,25 +369,6 @@ _py_thread__unwind_iframe_stack(py_thread_t* self, raddr_t iframe_raddr) {
             log_d("Circular frame reference detected");
             FAIL;
         }
-
-        // Up-stack optimisation: repeat the previous stack if a frame matches
-        // the previous sample's top frame. Only for non-native samples, and
-        // not while the thread runs an asyncio task: its frames must be split
-        // off (see py_asyncio__scan_task_list), which can't be done if they
-        // are in the part of the stack this would repeat.
-        if (!pargs_native && !isvalid(self->asyncio_task) && isvalid(curr) && curr == self->prev_top.frame) {
-            uintptr_t lasti = LASTI_UNSET;
-            void*     local = stack_chunk__resolve(self->stack, curr);
-            if (isvalid(local)) {
-                lasti = *(uintptr_t*)((char*)local + py_v->py_iframe.o_prev_instr);
-            } else if (success(copy_py(self->proc->ref, curr, py_iframe, fi))) {
-                lasti = V_FIELD(uintptr_t, fi, py_iframe, o_prev_instr);
-            }
-            if (lasti == self->prev_top.lasti) {
-                stack_py_push_repeat();
-                SUCCESS;
-            }
-        }
     }
 
     SUCCESS;
@@ -470,6 +385,58 @@ _py_thread__unwind_cframe_stack(py_thread_t* self) {
         FAIL;
 
     return fail(_py_thread__unwind_iframe_stack(self, V_FIELD(raddr_t, cframe, py_cframe, o_current_frame)));
+}
+
+// ----------------------------------------------------------------------------
+static inline uint64_t
+_py_thread__stack_hash_mix(uint64_t hash, uint64_t value) {
+    hash ^= value;
+    hash *= 0x100000001b3ULL;
+    return hash ^ (hash >> 32);
+}
+
+// ----------------------------------------------------------------------------
+// Find the previous sample's Python stack of the thread in the one just
+// unwound, by comparing every frame, rather than its top frame only: a frame
+// at the same address and instruction can be a new call with different
+// callers. As the previous stack can only be at the bottom of this one, its
+// identity is a hash of the frames computed from the bottom up. Returns the
+// index of its top frame (0 if the stack repeats in full), or -1 if not
+// found, and the hash of the whole stack in *out.
+static inline ssize_t
+_py_thread__find_repeat(py_thread_t* self, thread_tracker_entry_t* entry, uint64_t* out) {
+    *out = 0;
+
+    if (stack_is_empty())
+        return -1;
+
+    uint64_t hash = 0xcbf29ce484222325ULL;
+
+    // A freed code object can be replaced by a new one at the same address.
+    // 3.14+ counts them, so we can tell when it might have happened.
+    if (isvalid(self->proc->current_interp_state))
+        hash = _py_thread__stack_hash_mix(hash, self->proc->current_interp_state->code_object_gen);
+
+    // Only repeat the bottom of a stack outside native mode, and not while
+    // the thread runs an asyncio task, or did in the previous sample: its
+    // frames must be split off (see py_asyncio__scan_task_list), which can't
+    // be done if they are in the part of the stack this would repeat.
+    uint64_t prev    = isvalid(entry) ? entry->stack_hash : 0;
+    bool     partial = !pargs_native && !isvalid(self->asyncio_task) && isvalid(entry) && !entry->had_task;
+    ssize_t  found   = -1;
+
+    for (ssize_t i = stack_pointer() - 1; i >= 0; i--) {
+        py_frame_t frame = stack_py_get(i);
+        hash             = _py_thread__stack_hash_mix(hash, (uint64_t)(uintptr_t)frame.origin);
+        hash             = _py_thread__stack_hash_mix(hash, (uint64_t)(uintptr_t)frame.code);
+        hash             = _py_thread__stack_hash_mix(hash, (uint64_t)(unsigned int)frame.lasti);
+        if (prev && hash == prev && (i == 0 || partial))
+            found = i;
+    }
+
+    *out = hash ? hash : 1; // 0 means "no stack"
+
+    return found;
 }
 
 // ---- PUBLIC ----------------------------------------------------------------
@@ -494,8 +461,14 @@ _py_thread__read_remote(py_thread_t* self, raddr_t addr) {
 
     self->stack       = NULL;
     self->stack_raddr = NULL;
+    self->stack_top   = NULL;
     if (V_MIN(3, 11)) {
         self->stack_raddr = V_FIELD(raddr_t, ts, py_thread, o_stack);
+        // datastack_top, the end of the part of the chunk in use, follows
+        // datastack_chunk on all versions.
+        offset_t o_top    = py_v->py_thread.o_stack + sizeof(raddr_t);
+        if (o_top + sizeof(raddr_t) <= py_v->py_thread.size)
+            self->stack_top = *(raddr_t*)((char*)ts + o_top);
     }
 
     self->addr      = addr;
@@ -567,7 +540,7 @@ py_thread__read_remote(py_thread_t* self, raddr_t addr) {
 static inline void
 _py_thread__load_stack(py_thread_t* self) {
     if (!isvalid(self->stack) && isvalid(self->stack_raddr)) {
-        self->stack = stack_chunk_new(self->proc->ref, self->stack_raddr);
+        self->stack = stack_chunk_new(self->proc->ref, self->stack_raddr, self->stack_top);
     }
 }
 
@@ -590,9 +563,8 @@ _py_thread__read_asyncio_task(py_thread_t* self) {
 }
 
 // ----------------------------------------------------------------------------
-// Read the thread state and immediately perform the top-frame cache check.
-// Sets self->is_repeat; if not a repeat, loads the stack chunk right away to
-// minimise the window between the thread-state read and the frame data read.
+// Read the thread state and load the stack chunk right away, to minimise the
+// window between the thread-state read and the frame data read.
 int
 py_thread__read_with_stack_remote(py_thread_t* self, raddr_t addr, thread_tracker_t* tracker) {
     if (!isvalid(self)) { // GCOV_EXCL_START
@@ -603,7 +575,8 @@ py_thread__read_with_stack_remote(py_thread_t* self, raddr_t addr, thread_tracke
     if (fail(_py_thread__read_remote(self, addr)))
         FAIL;
 
-    self->is_repeat = false;
+    self->is_repeat     = false;
+    self->tracker_entry = NULL;
 
     if (!isvalid(tracker)) {
         _py_thread__read_asyncio_task(self);
@@ -611,45 +584,22 @@ py_thread__read_with_stack_remote(py_thread_t* self, raddr_t addr, thread_tracke
     }
 
     thread_tracker_entry_t* entry = thread_tracker__get_or_create(tracker, self->tid);
-    if (!isvalid(entry))
-        SUCCESS; // GCOV_EXCL_LINE
+    if (isvalid(entry)) {
+        entry->last_gen  = tracker->sample_gen;
+        entry->native_id = self->native_id;
 
-    entry->last_gen  = tracker->sample_gen;
-    entry->native_id = self->native_id;
-
-    // Resolve thread name if not yet done (or threading not imported yet).
-    if (entry->name_state != NAME_RESOLVED && isvalid(self->proc->current_interp_state)) {
-        py_thread__resolve_name(
-            self->proc->ref, self->proc->istate_raddr, self->proc->current_interp_state, entry, self->proc->py_v
-        );
-    }
-
-    V_DESC(self->proc->py_v);
-
-    // Read the top frame once; extract lasti + code for the repeat check.
-    // For Python < 3.11 heap-allocated frame objects can be freed and
-    // reallocated at the same address; verify the code object too.
-    // For >= 3.11 frames live in a stack chunk with variable sizing, so
-    // address collisions are rare enough that the frame check alone suffices.
-    void*     top_code  = NULL;
-    uintptr_t top_lasti = LASTI_UNSET;
-
-    if (_py_thread__read_top_frame_identity(self, &top_lasti, &top_code)) {
-        if (entry->top.frame == self->top_frame && top_lasti == entry->top.lasti
-            && (V_MIN(3, 11) || top_code == entry->top.code)) {
-            self->is_repeat = true;
-            _py_thread__read_asyncio_task(self);
-            SUCCESS;
+        // Resolve thread name if not yet done (or threading not imported yet).
+        if (entry->name_state != NAME_RESOLVED && isvalid(self->proc->current_interp_state)) {
+            py_thread__resolve_name(
+                self->proc->ref, self->proc->istate_raddr, self->proc->current_interp_state, entry, self->proc->py_v
+            );
         }
-    }
 
-    // Expose the previous top for partial-repeat detection during unwinding.
-    self->prev_top = entry->top;
+        self->tracker_entry = entry;
+    }
 
     _py_thread__load_stack(self);
     _py_thread__read_asyncio_task(self);
-
-    entry->top = (py_frame_id_t){self->top_frame, top_code, top_lasti};
 
     SUCCESS;
 }
@@ -678,39 +628,14 @@ void
 py_thread__unwind(py_thread_t* self) {
     bool error = false;
 
-    // Platform-specific native stack unwinding dispatch.
-    // Each platform header defines _py_thread__unwind_native which handles
-    // the is_interrupted check, kernel stack, and native frame unwinding.
-    if (pargs_native) {
-        _py_thread__unwind_native(self, &error);
-
-        if (stack_native_top() == (frame_t*)EVAL_FRAME_MAGIC) {
-            // Sentinel present: consume it so the emit loop only sees real frames.
-            (void)stack_native_pop();
-        } else if (self->is_repeat) {
-            // Python stack marked as repeat but _PyEval_EvalFrameDefault was not
-            // found on the native stack.  The thread is momentarily outside the
-            // eval loop (GIL handoff, C-extension call chain that doesn't pass
-            // through the eval frame at this instant).  Emit collected native
-            // frames only, and force a full Python unwind next sample to avoid
-            // cascading empty stacks via MOJO_STACK_REPEAT.
-            self->is_repeat               = false;
-            thread_tracker_entry_t* entry = thread_tracker__get_or_create(self->proc->thread_tracker, self->tid);
-            if (isvalid(entry))
-                entry->top.frame = NULL;
-        }
-    }
-
     V_DESC(self->proc->py_v);
 
-    // Clear the Python stack state before any Python stack unwinding.
+    // Unwind the Python stack first, as whether it repeats the previous one
+    // decides how much of the native stack is needed. In native mode the
+    // thread is already stopped.
     stack_reset();
 
-    if (self->is_repeat) {
-        // The top frame is the same as the previous sample, so we can skip
-        // unwinding and just push a repeat marker.
-        stack_py_push_repeat();
-    } else if (isvalid(self->top_frame)) {
+    if (isvalid(self->top_frame)) {
         // Ensure the stack chunk is loaded before unwinding
         _py_thread__load_stack(self);
 
@@ -729,8 +654,50 @@ py_thread__unwind(py_thread_t* self) {
         }
     }
 
+    thread_tracker_entry_t* entry = self->tracker_entry;
+
+    uint64_t hash      = 0;
+    ssize_t  repeat_at = error ? -1 : _py_thread__find_repeat(self, entry, &hash);
+
+    self->is_repeat = repeat_at == 0;
+
+    // Platform-specific native stack unwinding dispatch.
+    // Each platform header defines _py_thread__unwind_native which handles
+    // the is_interrupted check, kernel stack, and native frame unwinding.
+    if (pargs_native) {
+        _py_thread__unwind_native(self, &error);
+
+        if (stack_native_top() == (frame_t*)EVAL_FRAME_MAGIC) {
+            // Sentinel present: consume it so the emit loop only sees real frames.
+            (void)stack_native_pop();
+        } else {
+            // _PyEval_EvalFrameDefault was not found on the native stack. The
+            // thread is momentarily outside the eval loop (GIL handoff,
+            // C-extension call chain that doesn't pass through the eval frame
+            // at this instant), so no Python frames are emitted. Don't repeat
+            // this stack, nor have the next one repeat it.
+            self->is_repeat = false;
+            hash            = 0;
+        }
+    }
+
+    if (self->is_repeat) {
+        stack_reset();
+        stack_py_push_repeat();
+    } else if (repeat_at > 0) {
+        // Only the frames above the previous stack are new.
+        _stack->pointer = repeat_at;
+        stack_py_push_repeat();
+    }
+
     if (fail(_py_thread__resolve_thread_py_stack(self))) {
         error = true;
+    }
+
+    if (isvalid(entry)) {
+        // A stack is only repeated if it was emitted in full.
+        entry->stack_hash = error ? 0 : hash;
+        entry->had_task   = isvalid(self->asyncio_task);
     }
 
     if (error)

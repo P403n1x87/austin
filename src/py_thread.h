@@ -53,12 +53,13 @@ typedef struct thread {
 
     /* The per-thread datastack was introduced in Python 3.11 */
     raddr_t        stack_raddr;
+    raddr_t        stack_top; // end of the part of the chunk in use
     stack_chunk_t* stack;
 
     tstate_status_t status;
 
-    bool          is_repeat; // true when top_frame+code+lasti matches the previous sample
-    py_frame_id_t prev_top;  // previous sample's top frame identity (for partial repeat detection)
+    bool                    is_repeat;     // true when the Python stack is the same as the previous sample's
+    thread_tracker_entry_t* tracker_entry; // set by py_thread__read_with_stack_remote, if tracked
 
     raddr_t asyncio_task;       // the asyncio task this thread is running, if any, read along with its stack
     bool    asyncio_task_split; // whether that task's frames were split off this sample's stack
@@ -77,19 +78,16 @@ int
 py_thread__read_remote(py_thread_t*, raddr_t);
 
 /**
- * Read the thread state and immediately perform the top-frame cache check. Sets
- * self->is_repeat; if not a repeat, loads the stack chunk right away to
- * minimise the window between the thread-state read and the frame data read.
- * The tracker may be NULL, in which case this behaves like
- * py_thread__read_remote.
+ * Read the thread state and load the stack chunk right away, to minimise the
+ * window between the thread-state read and the frame data read. The tracker
+ * may be NULL, in which case this behaves like py_thread__read_remote.
  */
 int
 py_thread__read_with_stack_remote(py_thread_t*, raddr_t, thread_tracker_t*);
 
 /**
- * Get the next thread, if any.  If the tracker is non-NULL, checks the
- * top-frame cache immediately after reading the thread state and loads the
- * stack chunk if the stack has changed, setting self->is_repeat accordingly.
+ * Get the next thread, if any.  If the tracker is non-NULL, reads it with
+ * py_thread__read_with_stack_remote.
  *
  * @param  py_thread_t    self.
  * @param  thread_tracker_t optional cache (NULL for non-sampling callers).
