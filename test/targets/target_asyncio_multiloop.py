@@ -25,11 +25,36 @@
 # must show only its own tasks, never another thread's.
 
 import asyncio
+import socket
+import sys
 import threading
+
+# When run by the test suite, the first argument is the port of a socket to
+# connect to once every worker on both loops has started; the target then
+# stays in that state until it is killed, instead of finishing on its own
+# schedule (see run_python_when_ready in test/utils.py). Run without
+# arguments, it behaves as a plain script.
+READY_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else None
+
+
+def notify_ready():
+    if READY_PORT is not None:
+        socket.create_connection(("127.0.0.1", READY_PORT)).close()
+
+
+workers = 0
+workers_lock = threading.Lock()
 
 
 async def worker(n):
-    for _ in range(6):
+    global workers
+
+    with workers_lock:
+        workers += 1
+        if workers == 4:
+            notify_ready()
+
+    for _ in range(6 if READY_PORT is None else 1000):
         await asyncio.sleep(0.3)
     return n
 

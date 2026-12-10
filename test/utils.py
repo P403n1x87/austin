@@ -28,6 +28,7 @@ import sys
 from asyncio.subprocess import STDOUT
 from collections import Counter
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import cached_property
 from io import BytesIO
 from itertools import count
@@ -450,7 +451,7 @@ def run_python(
 def retry_until(
     run: Callable[[], CompletedProcess],
     predicate: Callable[[CompletedProcess], bool],
-    attempts: int = 15,
+    timeout: float = 10.0,
     interval: float = 0.15,
 ) -> CompletedProcess:
     """
@@ -459,14 +460,17 @@ def retry_until(
     freshly-spawned process's second thread, or a native-mode unwind
     reaching real user code, isn't guaranteed to exist yet after any fixed
     delay on a loaded CI runner.
+
+    The budget is wall-clock time, not a number of attempts: on a loaded
+    runner each austin invocation is slower too, so a fixed attempt count
+    shrinks the window it covers exactly when it is needed most.
     """
-    if attempts < 1:
-        raise ValueError("attempts must be at least 1")
+    deadline = monotonic() + timeout
 
     # The final attempt is unguarded, outside the loop: whatever it does --
     # raise or return a result predicate still doesn't match -- is the real
-    # answer once retries are exhausted, not something to swallow.
-    for _ in range(attempts - 1):
+    # answer once the time budget is spent, not something to swallow.
+    while monotonic() + interval < deadline:
         try:
             result = run()
         except RuntimeError:
@@ -484,7 +488,7 @@ def retry_until(
 def retry_where(
     pid: int,
     predicate: Callable[[str], bool],
-    attempts: int = 15,
+    timeout: float = 10.0,
     interval: float = 0.15,
 ) -> CompletedProcess:
     """
@@ -495,9 +499,51 @@ def retry_where(
     return retry_until(
         lambda: austin("-w", str(pid)),
         lambda result: predicate(result.stdout),
-        attempts=attempts,
+        timeout=timeout,
         interval=interval,
     )
+
+
+@contextmanager
+def run_python_when_ready(
+    version: str, script: str, *args: str, timeout: float = 30.0
+) -> Iterator[Popen]:
+    """Run a target script and wait until it reports that it is ready.
+
+    The port of a listening socket is passed to the target as its first
+    argument; the target connects to it once it has reached the state the
+    test wants to observe (and, by convention, stays in it until killed). This
+    keeps slow interpreter startup on a loaded CI runner -- e.g. importing
+    asyncio from a slow disk -- out of the window the test samples in. The
+    target is killed on exit.
+    """
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(0.1)
+        port = server.getsockname()[1]
+
+        with run_python(version, script, str(port), *args) as p:
+            try:
+                deadline = monotonic() + timeout
+                while True:
+                    try:
+                        conn, _ = server.accept()
+                        conn.close()
+                        break
+                    except socket.timeout:
+                        if p.poll() is not None:
+                            raise RuntimeError(
+                                f"{script} exited with code {p.returncode} "
+                                f"before becoming ready:\n{p.stderr.read().decode()}"
+                            )
+                        if monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"{script} did not become ready within {timeout}s"
+                            )
+
+                yield p
+
+            finally:
+                p.kill()
 
 
 def get_free_port() -> int:

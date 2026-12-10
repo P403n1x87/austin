@@ -25,11 +25,34 @@
 # task tree's parent/child rendering.
 
 import asyncio
+import socket
+import sys
+
+# When run by the test suite, the first argument is the port of a socket to
+# connect to once both workers have reached leaf_work; the target then stays
+# in that state until it is killed, instead of finishing on its own schedule
+# (see run_python_when_ready in test/utils.py). Run without arguments, it
+# behaves as a plain script.
+READY_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else None
+
+
+def notify_ready():
+    if READY_PORT is not None:
+        socket.create_connection(("127.0.0.1", READY_PORT)).close()
+
+
+leaf_workers = 0
 
 
 async def leaf_work(n):
+    global leaf_workers
+
+    leaf_workers += 1
+    if leaf_workers == 2:
+        notify_ready()
+
     total = 0
-    for _ in range(6):
+    for _ in range(6 if READY_PORT is None else 1000):
         await asyncio.sleep(0.3)
         total += n
     return total

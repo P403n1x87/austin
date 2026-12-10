@@ -29,13 +29,36 @@
 # every other asyncio test target exercises.
 
 import asyncio
+import socket
+import sys
+
+# When run by the test suite, the first argument is the port of a socket to
+# connect to once both waiters are awaiting the shared task; the target then
+# stays in that state until it is killed, instead of finishing on its own
+# schedule (see run_python_when_ready in test/utils.py). Run without
+# arguments, it behaves as a plain script.
+READY_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else None
+
+
+def notify_ready():
+    if READY_PORT is not None:
+        socket.create_connection(("127.0.0.1", READY_PORT)).close()
 
 
 async def shared_worker():
-    await asyncio.sleep(2)
+    await asyncio.sleep(2 if READY_PORT is None else 300)
+
+
+waiters = 0
 
 
 async def fan_in_waiter(shared_task):
+    global waiters
+
+    waiters += 1
+    if waiters == 2:
+        notify_ready()
+
     await shared_task
 
 
