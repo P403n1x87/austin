@@ -24,11 +24,10 @@
 // consecutive samples and emit MOJO_STACK_REPEAT instead of re-emitting the
 // full frame sequence.
 //
-// Python-only mode: identity is the top_frame remote address checked before
-// unwinding, so the unwind can be skipped entirely on a repeat.
-//
-// Native mode: identity is a hash of the resolved stack buffers computed after
-// unwinding; only the emit is skipped on a repeat.
+// The identity of a stack is a hash of its raw Python frames, computed after
+// unwinding (see _py_thread__find_repeat), so only the resolution and the emit
+// of the frames are skipped on a repeat, and, in native mode, the unwinding of
+// the native frames below the innermost Python one.
 //
 // Dead threads are evicted by comparing last_gen against sample_gen, which is
 // incremented at the start of each full thread sweep.
@@ -41,14 +40,6 @@
 
 #define MAX_THREAD_TRACKER 256
 
-#define LASTI_UNSET ((uintptr_t)-1)
-
-typedef struct {
-    void*     frame; // remote address of the top frame (NULL = no prior emit)
-    void*     code;  // code object at frame, guards against frame reuse (< 3.11)
-    uintptr_t lasti; // lasti/prev_instr at frame, guards against same frame/different line
-} py_frame_id_t;
-
 typedef enum {
     NAME_UNRESOLVED = 0, // not yet attempted
     NAME_RESOLVED,       // name is set; don't retry
@@ -56,10 +47,11 @@ typedef enum {
 } thread_name_state_t;
 
 typedef struct {
-    uintptr_t           tid;       // display TID (kernel TID on Linux, pthread_t on macOS)
-    uintptr_t           native_id; // PyThreadState.thread_id — always pthread_t;
-                                   // matches threading._active ident on all platforms
-    py_frame_id_t       top;       // Python-only pre-unwind identity
+    uintptr_t           tid;        // display TID (kernel TID on Linux, pthread_t on macOS)
+    uintptr_t           native_id;  // PyThreadState.thread_id — always pthread_t;
+                                    // matches threading._active ident on all platforms
+    uint64_t            stack_hash; // identity of the last emitted Python stack (0 = none)
+    bool                had_task;   // whether the thread was running an asyncio task then
     unsigned int        last_gen;
     char                name[128];
     thread_name_state_t name_state;
