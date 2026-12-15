@@ -25,17 +25,40 @@
 # task_awaited_by as a plain reference when it has one waiter, but switches
 # to a set once a second, distinct task starts awaiting it too -- this is
 # the only way to exercise Austin's waiter-SET walk (py_set.h /
-# _py_asyncio__emit_waiter_set), as opposed to the single-waiter fast path
+# _py_asyncio__resolve_waiters), as opposed to the single-waiter fast path
 # every other asyncio test target exercises.
 
 import asyncio
+import socket
+import sys
+
+# When run by the test suite, the first argument is the port of a socket to
+# connect to once both waiters are awaiting the shared task; the target then
+# stays in that state until it is killed, instead of finishing on its own
+# schedule (see run_python_when_ready in test/utils.py). Run without
+# arguments, it behaves as a plain script.
+READY_PORT = int(sys.argv[1]) if len(sys.argv) > 1 else None
+
+
+def notify_ready():
+    if READY_PORT is not None:
+        socket.create_connection(("127.0.0.1", READY_PORT)).close()
 
 
 async def shared_worker():
-    await asyncio.sleep(2)
+    await asyncio.sleep(2 if READY_PORT is None else 300)
+
+
+waiters = 0
 
 
 async def fan_in_waiter(shared_task):
+    global waiters
+
+    waiters += 1
+    if waiters == 2:
+        notify_ready()
+
     await shared_task
 
 

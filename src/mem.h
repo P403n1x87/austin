@@ -186,6 +186,57 @@ copy_memory(proc_ref_t proc_ref, raddr_t restrict addr, ssize_t len, void* restr
     return result != len;
 }
 
+typedef struct {
+    raddr_t addr;
+    void*   buf;
+    size_t  len;
+} mem_chunk_t;
+
+#define MEM_CHUNKS_MAX 5
+
+/**
+ * Copy several chunks of memory from another process, with a single system
+ * call where the platform allows it.
+ * @param proc_ref  the process reference (platform-dependent)
+ * @param chunks    the chunks to copy
+ * @param n         the number of chunks, at most MEM_CHUNKS_MAX
+ *
+ * @return  zero if all the chunks were copied in full, otherwise non-zero.
+ */
+static inline int
+copy_memory_chunks(proc_ref_t proc_ref, mem_chunk_t* chunks, int n) {
+#if defined(PL_LINUX)
+    struct iovec local[MEM_CHUNKS_MAX];
+    struct iovec remote[MEM_CHUNKS_MAX];
+    ssize_t      total = 0;
+
+    if (n <= 0 || n > MEM_CHUNKS_MAX) // GCOV_EXCL_LINE
+        FAIL;                         // GCOV_EXCL_LINE
+
+    for (int i = 0; i < n; i++) {
+        local[i].iov_base   = chunks[i].buf;
+        local[i].iov_len    = chunks[i].len;
+        remote[i].iov_base  = chunks[i].addr;
+        remote[i].iov_len   = chunks[i].len;
+        total              += chunks[i].len;
+    }
+
+    ssize_t result = process_vm_readv(proc_ref, local, n, remote, n, 0);
+    if (result != total) { // GCOV_EXCL_START
+        set_error(MEMCOPY, "Cannot copy remote memory");
+        FAIL;
+    } // GCOV_EXCL_STOP
+
+    SUCCESS;
+#else
+    for (int i = 0; i < n; i++)
+        if (fail(copy_memory(proc_ref, chunks[i].addr, chunks[i].len, chunks[i].buf)))
+            FAIL;
+
+    SUCCESS;
+#endif
+}
+
 /**
  * Return the total physical memory installed on the system, in KB.
  * @return  the total physical memory installed on the system, in KB.

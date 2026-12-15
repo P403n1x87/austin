@@ -31,6 +31,7 @@
 
 #include "code.h"
 #include "frame.h"
+#include "misc.h"
 #include "object.h"
 
 typedef struct _PyInterpreterFrame3_11 {

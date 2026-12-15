@@ -261,6 +261,162 @@ def test_qualnames(py, austin):
     assert has_frame(result.samples, "qualnames.py", "Bar.run")
 
 
+@pytest.mark.parametrize(
+    "prefix,width",
+    [
+        ("gen_", 4),
+        # Long names are compared by their tail, and unpadded numbers make
+        # recycled names change length.
+        ("gen_" + "x" * 300 + "_", 0),
+    ],
+    ids=["short", "long"],
+)
+@variants
+@allpythons()
+def test_fork_volatile_code(py, austin, prefix, width):
+    # Module and class bodies are freed once they have run, and new ones are
+    # likely to reuse their addresses. Check that frames for recycled code
+    # objects are not reported with the names of the ones they replaced.
+    n = 50
+    result = austin(
+        "-i",
+        "1ms",
+        *python(py),
+        target("volatile_code.py"),
+        str(n),
+        "0.02",
+        prefix,
+        str(width),
+    )
+    assert version_in(py, result.stderr or result.stdout), (
+        result.stderr or result.stdout
+    )
+
+    seen = set()
+    total = 0
+    mismatches = []
+    for sample in result.samples:
+        if not sample.frames:
+            continue
+
+        ids = set()
+        gen = []
+        bad = False
+        for frame in sample.frames:
+            filename = Path(frame.filename).name
+            if not (filename.startswith(prefix) and filename.endswith(".py")):
+                continue
+            gen.append((filename[-20:], frame.function))
+            file_id = filename.removeprefix(prefix).removesuffix(".py")
+            if frame.function == "<module>":
+                ids.add(file_id)
+            elif frame.function.startswith("C_"):
+                ids.add(frame.function[2:])
+                bad |= frame.function[2:] != file_id
+
+        if not ids:
+            continue
+
+        total += 1
+        if bad or len(ids) > 1:
+            mismatches.append(gen)
+        seen |= ids
+
+    # The odd sample might be taken while the stack is changing, and before
+    # 3.12 a recycled entry might be reported with its old names until its
+    # strings are next checked (see CODE_STRING_CHECK_PERIOD), which is much
+    # shorter than an iteration. Entries that stay stale cause many more.
+    assert len(mismatches) <= total * 15 // 100, (
+        len(mismatches),
+        total,
+        mismatches[:5],
+    )
+
+    # Guard against stale entries that are consistently wrong, e.g. always
+    # reporting the first generated module.
+    assert len(seen) > n // 2, (len(seen), total, result.metadata)
+
+
+@pytest.mark.parametrize("mode", ["parent", "grandparent", "partial"])
+@variants
+@allpythons()
+def test_fork_stale_callers(py, austin, mode):
+    # A function that blocks on the same instruction is called by two callers
+    # in turns. Check that repeated stacks are not reported with the callers
+    # of an earlier call.
+    n = 30
+    result = austin(
+        "-i", "1ms", *python(py), target("stale_callers.py"), mode, str(n), "0.04"
+    )
+    assert version_in(py, result.stderr or result.stdout), (
+        result.stderr or result.stdout
+    )
+
+    # The samples of the target's only thread, in the order they were taken.
+    keys = []
+    for sample in result.samples:
+        names = {
+            f.function
+            for f in (sample.frames or ())
+            if Path(f.filename).name == "stale_callers.py"
+        }
+        callers = names & {"caller_a", "caller_b"}
+        if len(callers) == 1 and names & {"leaf", "run"}:
+            keys.append(("leaf" in names, callers.pop()))
+
+    # Enough samples for runs of at least 3 per call (austinp samples slowly).
+    counts = {k: keys.count(k) for k in set(keys)}
+    assert len(keys) >= n * 5, counts
+
+    if mode == "partial":
+        # Only caller_b calls leaf.
+        wrong = counts.get((True, "caller_a"), 0) + counts.get((False, "caller_b"), 0)
+        assert wrong <= len(keys) * 5 // 100, counts
+
+    # Each call should show up as a run of samples with its caller. Ignore the
+    # odd sample taken while the stack is changing.
+    runs = []
+    for k in keys:
+        if runs and runs[-1][0] == k:
+            runs[-1][1] += 1
+        else:
+            runs.append([k, 1])
+    calls = []
+    for k, length in runs:
+        if length >= 3 and (not calls or calls[-1] != k):
+            calls.append(k)
+    assert len(calls) >= n * 3 // 4, (len(calls), counts)
+
+
+@variants
+@allpythons()
+def test_fork_non_ascii_names(py, austin):
+    # The names in the target cover every kind of str object: latin-1 (1 byte
+    # per character), UCS-2 (2 bytes) and UCS-4 (4 bytes, the file name).
+    result = austin("-i", "1ms", *python(py), target("non_ascii.py"))
+    assert version_in(py, result.stderr or result.stdout), (
+        result.stderr or result.stdout
+    )
+
+    # Python 3.10 has no co_qualname, so methods are reported by name only.
+    has_qualnames = tuple(int(_) for _ in py.rstrip("t").split(".")) >= (3, 11)
+    method = "Clé.método" if has_qualnames else "método"
+
+    names = {
+        (Path(f.filename).name, f.function)
+        for s in result.samples
+        for f in (s.frames or ())
+    }
+    for function in ("función", "函数", method):
+        assert has_frame(result.samples, "módulo_函数_🐍.py", function), sorted(names)
+
+    # Lone surrogates can't be encoded as UTF-8, so they become U+FFFD.
+    assert has_frame(result.samples, "bad_�.py", "reemplazo"), sorted(names)
+
+    ts = {thread for _, thread, _ in threads(result.samples)}
+    assert "hilo_ñ" in ts, ts
+
+
 @allpythons()
 def test_fork_thread_names(py):
     result = austin("-i", "1ms", *python(py), target("target34.py"))

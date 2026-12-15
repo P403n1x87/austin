@@ -1,3 +1,23 @@
+2026-**-** v4.1.1
+
+  Bugfix: fixed frames being reported with the wrong function or file name on
+  CPython 3.13 and earlier.
+
+  Bugfix: fixed non-ASCII file, function, thread and task names being reported
+  as empty or wrong, or frames with such names being dropped entirely.
+
+  Bugfix: fixed native mode on Linux losing the Python frames of many samples,
+  adding bogus frames to some stacks, and reporting some native frames with the
+  name of an unrelated function.
+
+  Bugfix: fixed asyncio tasks awaited through asyncio.gather(), asyncio.shield()
+  or asyncio.as_completed() missing from the task tree on CPython 3.14.11, 3.15.3
+  and later.
+
+  Bugfix: fixed some samples being reported with the callers of an earlier call
+  of the same function, e.g. while it was blocked in a call.
+
+
 2026-10-27 v4.1.0
 
   Added support for CPython 3.15.

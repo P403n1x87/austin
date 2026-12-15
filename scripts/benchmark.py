@@ -10,14 +10,15 @@ import shutil
 from subprocess import TimeoutExpired
 import sys
 import typing as t
+import warnings
 from argparse import ArgumentParser
 from dataclasses import dataclass
-from math import floor, log
+from math import floor, isnan, log
 from pathlib import Path
 from textwrap import wrap
 
 from common import download_release
-from scipy.stats import ttest_ind
+from scipy.stats import ttest_rel
 
 from test.utils import target
 
@@ -358,8 +359,6 @@ def _platform_label(info: t.Dict[str, str]) -> str:
 
 
 class Outcome:
-    __critical_p__ = 0.025
-
     def __init__(self, data: list[float]) -> None:
         self.data = data
         self.mean = sum(data) / len(data)
@@ -384,18 +383,55 @@ class Outcome:
     def __len__(self):
         return len(repr(self))
 
-    def __eq__(self, other: "Outcome") -> bool:
-        t, p = ttest_ind(self.data, other.data, equal_var=False)
-        return p < self.__critical_p__
+
+def p_value(a: Outcome, b: Outcome) -> float:
+    """Two-sided p-value for a difference between two sets of paired runs.
+
+    The i-th run of each version ran next to each other, so a paired t-test
+    cancels out any drift during the scenario.
+    """
+    with warnings.catch_warnings():
+        # Nearly identical runs, e.g. error rates that are always 0, are fine.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        _, p = ttest_rel(a.data, b.data)
+    return 1.0 if isnan(p) else float(p)
+
+
+def benjamini_hochberg(pvalues: t.List[float], alpha: float) -> t.List[bool]:
+    """Which p-values are significant, keeping the expected share of false
+    discoveries among them at most alpha (Benjamini-Hochberg)."""
+    m = len(pvalues)
+    order = sorted(range(m), key=lambda i: pvalues[i])
+    cutoff = 0
+    for rank, i in enumerate(order, 1):
+        if pvalues[i] <= alpha * rank / m:
+            cutoff = rank
+    significant = [False] * m
+    for rank, i in enumerate(order, 1):
+        significant[i] = rank <= cutoff
+    return significant
 
 
 Results = t.Tuple[str, t.Dict[str, Outcome]]
+
+
+class Evidence(enum.IntEnum):
+    """How strongly the runs suggest that a metric has changed."""
+
+    NONE = 0
+    # p < alpha on its own, but not after correcting for multiple comparisons:
+    # some of these are expected by chance, so they are worth a rerun.
+    POSSIBLE = 1
+    # Significant after correcting for multiple comparisons.
+    SIGNIFICANT = 2
 
 
 class Renderer(abc.ABC):
     BETTER = "better"
     WORSE = "worse"
     SAME = "same"
+    POSSIBLY_BETTER = "(better)"
+    POSSIBLY_WORSE = "(worse)"
 
     @abc.abstractmethod
     def render_header(self, title: str, level: int = 1) -> None: ...
@@ -436,41 +472,60 @@ class TerminalRenderer(Renderer):
         self.render_table(table)
         print()
 
+    def _cell(self, evidence: Evidence, sign: int) -> str:
+        if evidence == Evidence.SIGNIFICANT:
+            return {1: self.BETTER, -1: self.WORSE}[sign]
+        if evidence == Evidence.POSSIBLE:
+            return {1: self.POSSIBLY_BETTER, -1: self.POSSIBLY_WORSE}[sign]
+        return self.SAME
+
+    def _render_summary_table(self, rows, level: int) -> None:
+        # Partition by metrics class — metric columns differ between
+        # Normal and Native scenarios, so we render a table per class.
+        by_metrics: t.Dict[t.Type[Metrics], t.List[t.Tuple[str, list]]] = {}
+        for title, metrics_class, tests in rows:
+            by_metrics.setdefault(metrics_class, []).append((title, tests))
+
+        multi = len(by_metrics) > 1
+        for metrics_class, group in by_metrics.items():
+            if multi:
+                self.render_header(metrics_class.__name__, level=level + 1)
+            self.render_table(
+                [
+                    (title, {m: self._cell(e, s) for m, e, s in tests})
+                    for title, tests in group
+                ]
+            )
+
     def render_summary(self, summary, skipped, level=2):
-        if not summary:
+        significant = [
+            row
+            for row in summary
+            if any(e == Evidence.SIGNIFICANT for _, e, _ in row[2])
+        ]
+        possible = [row for row in summary if row not in significant]
+
+        if not significant:
             self.render_paragraph(
                 "No significant difference in performance between versions."
             )
         else:
             self.render_paragraph(
                 "The following scenarios show a statistically significant difference "
-                "in performance between the two versions."
+                "in performance between the two versions. Possible differences "
+                f"(see below) are shown as {self.POSSIBLY_BETTER} and "
+                f"{self.POSSIBLY_WORSE}."
             )
+            self._render_summary_table(significant, level)
 
-            # Partition by metrics class — metric columns differ between
-            # Normal and Native scenarios, so we render a table per class.
-            by_metrics: t.Dict[t.Type[Metrics], t.List[t.Tuple[str, list]]] = {}
-            for title, metrics_class, tests in summary:
-                by_metrics.setdefault(metrics_class, []).append((title, tests))
-
-            multi = len(by_metrics) > 1
-            for metrics_class, rows in by_metrics.items():
-                if multi:
-                    self.render_header(metrics_class.__name__, level=level + 1)
-                self.render_table(
-                    [
-                        (
-                            title,
-                            {
-                                m: {1: self.BETTER, -1: self.WORSE}[s]
-                                if c
-                                else self.SAME
-                                for m, c, s in tests
-                            },
-                        )
-                        for title, tests in rows
-                    ]
-                )
+        if possible:
+            self.render_paragraph(
+                "The following scenarios show possible differences: they are "
+                "significant on their own, but not once corrected for the number of "
+                "comparisons, so some of them are expected by chance. Rerun the "
+                "benchmarks to confirm them."
+            )
+            self._render_summary_table(possible, level)
 
         if skipped:
             self.render_paragraph(
@@ -520,6 +575,10 @@ class MarkdownRenderer(TerminalRenderer):
     BETTER = ":green_circle:"
     WORSE = ":red_circle:"
     SAME = ":yellow_circle:"
+    # Emoji characters rather than shortcodes, which GitHub doesn't render when
+    # they are wrapped in parentheses.
+    POSSIBLY_BETTER = "(🟢)"
+    POSSIBLY_WORSE = "(🔴)"
 
     def render_header(self, title: str, level: int = 1) -> None:
         print(f"{'#' * level} {title}")
@@ -590,23 +649,45 @@ class PlatformReport:
 
 
 def summarize(
-    entries: t.List[ScenarioEntry],
-) -> t.List[t.Tuple[str, t.Type[Metrics], t.List[t.Tuple[str, bool, int]]]]:
-    """Build significance summary, one row per scenario that has any
-    statistically-significant metric change between base and dev."""
-    summary = []
+    entries: t.List[ScenarioEntry], alpha: float
+) -> t.List[t.Tuple[str, t.Type[Metrics], t.List[t.Tuple[str, Evidence, int]]]]:
+    """Build significance summary, one row per scenario that has any metric
+    change between base and dev that is at least possible (see Evidence).
+
+    Each metric is tested across all the scenarios, so the p-values of each
+    metric are corrected for multiple comparisons, at a false discovery rate of
+    alpha.
+    """
+    tests: t.List[t.List[t.List]] = []  # per entry: [[name, p, sign]]
     for entry in entries:
         (_, a), (_, b) = entry.table[-2:]
-        tests = []
+        entry_tests = []
         for m in entry.metrics_class.ALL:
             if m.name not in a or m.name not in b:
                 continue
             delta = b[m.name].mean - a[m.name].mean
             sign = int(delta * m.correlation / (abs(delta) or 1))
-            tests.append((m.name, a[m.name] == b[m.name], sign))
-        if any(c for _, c, _ in tests):
-            summary.append((entry.title, entry.metrics_class, tests))
-    return summary
+            entry_tests.append([m.name, p_value(a[m.name], b[m.name]), sign])
+        tests.append(entry_tests)
+
+    for name in {test[0] for entry_tests in tests for test in entry_tests}:
+        group = [
+            test for entry_tests in tests for test in entry_tests if test[0] == name
+        ]
+        for test, significant in zip(
+            group, benjamini_hochberg([test[1] for test in group], alpha)
+        ):
+            test[1] = (
+                Evidence.SIGNIFICANT
+                if significant
+                else Evidence.POSSIBLE if test[1] < alpha else Evidence.NONE
+            )
+
+    return [
+        (entry.title, entry.metrics_class, [tuple(test) for test in entry_tests])
+        for entry, entry_tests in zip(entries, tests)
+        if any(evidence for _, evidence, _ in entry_tests)
+    ]
 
 
 # ---- JSON (de)serialisation ------------------------------------------------
@@ -687,61 +768,85 @@ def merge_results(parts: t.List[PlatformReport]) -> t.List[PlatformReport]:
 # ---- Benchmark runner ------------------------------------------------------
 
 
-def benchmark(opts: ArgumentParser) -> None:
-    Outcome.__critical_p__ = opts.pvalue
+def _variants(scenario: Scenario) -> t.Dict[str, t.Any]:
+    variants = {}
+    for version in VERSIONS:
+        try:
+            variants[version] = download_release(
+                version, Path("/tmp"), variant_name=scenario.variant
+            )
+        except RuntimeError:
+            print(
+                f"WARNING: Could not download {scenario.variant} {version}",
+                file=sys.stderr,
+            )
+    return variants
 
+
+def warm_up(scenario: Scenario, runs: int) -> None:
+    """Run each version a few times and discard the results, so that the first
+    measured runs don't pay for cold caches or a slow CPU clock."""
+    for version, austin in _variants(scenario).items():
+        for _ in range(runs):
+            print(f"> Warming up Austin {version} ...    ", end="\r", file=sys.stderr)
+            try:
+                austin(*scenario.args)
+            except (RuntimeError, TimeoutExpired):
+                break
+
+
+def benchmark(opts: ArgumentParser) -> None:
     entries: t.List[ScenarioEntry] = []
     skipped: t.List[str] = []
 
-    for scenario in SCENARIOS:
-        if opts.k is not None and not opts.k.search(scenario.title):
-            continue
+    scenarios = [s for s in SCENARIOS if opts.k is None or opts.k.search(s.title)]
+    if scenarios and opts.warmup:
+        warm_up(scenarios[0], opts.warmup)
 
+    for scenario in scenarios:
         print(f"Running scenario {scenario.title} ...", file=sys.stderr)
 
-        table: t.List[Results] = []
-        for version in VERSIONS:
-            print(f"> Running with Austin {version} ...    ", end="\r", file=sys.stderr)
-            try:
-                austin = download_release(
-                    version, Path("/tmp"), variant_name=scenario.variant
-                )
-            except RuntimeError:
+        variants = _variants(scenario)
+
+        # Alternate the versions in ABBA order (base, dev, dev, base, ...), so
+        # that any drift during the scenario affects them alike, and keep track
+        # of the run index, so that the i-th runs can be compared in pairs.
+        stats: t.Dict[str, t.Dict[int, t.Dict[str, float]]] = {v: {} for v in variants}
+        failed: t.Set[str] = set()
+        for i in range(opts.n):
+            for version in list(variants)[:: 1 if i % 2 == 0 else -1]:
+                if version in failed:
+                    continue
                 print(
-                    f"WARNING: Could not download {scenario.variant} {version}",
+                    f"> Run {i + 1}/{opts.n} with Austin {version} ...    ",
+                    end="\r",
                     file=sys.stderr,
                 )
-                continue
-
-            runs = []
-            for _ in range(opts.n):
                 try:
-                    runs.append(austin(*scenario.args))
+                    run = variants[version](*scenario.args)
                 except (RuntimeError, TimeoutExpired):
-                    break  # binary doesn't support these args or timed out
-            stats = [
-                s
-                for s in (scenario.metrics.compute(r.metadata) for r in runs)
-                if s is not None
-            ]
-            if not stats:
+                    failed.add(version)  # doesn't support these args or timed out
+                    continue
+                metrics = scenario.metrics.compute(run.metadata)
+                if metrics is not None:
+                    stats[version][i] = metrics
+
+        for version in list(stats):
+            if not stats[version]:
                 print(
                     f"WARNING: No valid stats for {scenario.variant} {version} "
                     f"with args {scenario.args}",
                     file=sys.stderr,
                 )
-                continue
-            table.append(
-                (
-                    version,
-                    {
-                        key: Outcome([s[key] for s in stats])
-                        for key in list(stats[0].keys())
-                    },
-                )
-            )
+                del stats[version]
 
-        if len(table) < 2:
+        # Compare the runs that every version completed, in pairs.
+        pairs = (
+            sorted(set.intersection(*(set(runs) for runs in stats.values())))
+            if len(stats) == len(VERSIONS)
+            else []
+        )
+        if len(pairs) < 2:
             print(
                 f"WARNING: Skipping scenario {scenario.title!r} — "
                 "insufficient data (base may not support this scenario)",
@@ -749,6 +854,14 @@ def benchmark(opts: ArgumentParser) -> None:
             )
             skipped.append(scenario.title)
             continue
+
+        table: t.List[Results] = [
+            (
+                version,
+                {key: Outcome([runs[i][key] for i in pairs]) for key in runs[pairs[0]]},
+            )
+            for version, runs in stats.items()
+        ]
 
         entries.append(ScenarioEntry(scenario.title, scenario.metrics, table))
 
@@ -782,7 +895,7 @@ def render(reports: t.List[PlatformReport], opts: ArgumentParser) -> None:
     for report in reports:
         if multi_platform:
             renderer.render_header(report.label, level=platform_level)
-        summary = summarize(report.scenarios)
+        summary = summarize(report.scenarios, opts.pvalue)
         renderer.render_summary(summary, report.skipped, level=platform_level)
 
     # --- Benchmark Results (grouped per platform, collapsible in markdown) -
@@ -837,7 +950,16 @@ def main():
         "--pvalue",
         type=float,
         default=0.025,
-        help="The p-value to use when testing for statistical significance",
+        help="The false discovery rate to allow when testing for statistical "
+        "significance across scenarios",
+    )
+
+    argp.add_argument(
+        "-w",
+        "--warmup",
+        type=int,
+        default=1,
+        help="Number of discarded warm-up runs of each version before measuring",
     )
 
     argp.add_argument(

@@ -30,6 +30,7 @@
 #include <stdint.h>
 
 #include "object.h"
+#include "string.h"
 
 // ---- Objects/dict-common.h (3.10-3.11) / Include/internal/pycore_dict.h ----
 

@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include <sys/types.h>
+
 // ---- object.h --------------------------------------------------------------
 
 #define PyObject_HEAD     PyObject ob_base;

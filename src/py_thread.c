@@ -102,6 +102,13 @@ _py_thread__resolve_py_stack(py_thread_t* self, stack_dt* stack) {
         key_dt   frame_key = py_frame_key(py_frame.code, lasti);
         frame_t* frame     = lru_cache__maybe_hit(cache, frame_key);
 
+        // A volatile code object might have been freed and its address reused.
+        if (isvalid(frame)
+            && _code__is_recycled(
+                self->proc, py_frame.code, &frame->code_ident, frame->filename->value, frame->scope->value
+            ))
+            frame = NULL;
+
         if (!isvalid(frame)) {
             frame = _frame_remote(self->proc, py_frame.code, lasti);
             if (!isvalid(frame)) {
@@ -109,6 +116,8 @@ _py_thread__resolve_py_stack(py_thread_t* self, stack_dt* stack) {
                 stack->pointer = i;
                 FAIL;
             }
+            // Not lru_cache__replace: a stale frame might still be on this
+            // stack (e.g. on a key collision), so let the LRU dispose of it.
             lru_cache__store(cache, frame_key, frame);
 
             event_handler__emit_new_frame(frame);
@@ -132,54 +141,97 @@ _py_thread__resolve_task_py_stack(py_thread_t* self) {
     return _py_thread__resolve_py_stack(self, _task_stack);
 }
 
+// Frames outside of the stack chunk (e.g. entry frames on the C stack, and
+// coroutine frames), read along with it at the addresses they last had.
+static char        _outside[4][256];
+static mem_chunk_t _outside_read[4];
+static int         _n_outside = 0;
+
 // ----------------------------------------------------------------------------
-// Read the top frame into a local buffer and extract lasti + code for the
-// repeat-detection identity check.  Handles the CFrame indirection on 3.11-3.12
-// (where self->top_frame is a CFrame, not an iframe) without using the stack
-// chunk (which may not be loaded yet at this call site).
-// Returns true on success, false if the read failed or top_frame is invalid.
-static inline bool
-_py_thread__read_top_frame_identity(py_thread_t* self, uintptr_t* out_lasti, void** out_code) {
+static inline uint64_t
+_stack_id_mix(uint64_t hash, uintptr_t value) {
+    hash = (hash ^ (uint64_t)value) * 0x100000001b3ULL;
+    return hash ^ (hash >> 32);
+}
+
+// ----------------------------------------------------------------------------
+// The identity of the stack: a hash of the address, code object and
+// instruction of every frame, as a frame at the same address and instruction
+// can be a new call with different callers. Frames are read from the copy of
+// the stack chunk if they are in it. Returns 0 if the stack can't be read.
+static inline uint64_t
+_py_thread__stack_id(py_thread_t* self, thread_tracker_entry_t* entry) {
     V_DESC(self->proc->py_v);
+
+    py_proc_t* proc       = self->proc;
+    void*      outside[4] = {NULL};
+    int        n_outside  = 0;
+    raddr_t    curr       = self->top_frame;
+    uint64_t   hash       = 0xcbf29ce484222325ULL;
 
     V_ALLOCA(iframe, fi);
 
-    py_proc_t* proc = self->proc;
+    // A freed code object can be replaced by a new one at the same address.
+    // 3.14+ counts them, so we can tell when it might have happened.
+    if (isvalid(proc->current_interp_state))
+        hash = _stack_id_mix(hash, proc->current_interp_state->code_object_gen);
 
-    *out_lasti = LASTI_UNSET;
-    *out_code  = NULL;
-
-    if (!isvalid(self->top_frame))
-        return false;
-
-    if (V_MIN(3, 11)) {
-        raddr_t iframe_addr = self->top_frame;
-
-        if (!V_MIN(3, 13)) {
-            // 3.11-3.12: top_frame is a CFrame pointer; dereference current_frame.
-            PyCFrame cframe;
-            if (fail(copy_py(proc->ref, self->top_frame, py_cframe, cframe)))
-                return false;
-            iframe_addr = V_FIELD(raddr_t, cframe, py_cframe, o_current_frame);
-            if (!isvalid(iframe_addr))
-                return false;
-        }
-
-        if (fail(copy_py(proc->ref, iframe_addr, py_iframe, fi)))
-            return false;
-
-        *out_lasti = V_FIELD(uintptr_t, fi, py_iframe, o_prev_instr);
-        // out_code not used for >= 3.11 (code-object guard only applies to < 3.11)
-    } else {
-        PyFrameObject fr;
-        if (fail(copy_py(proc->ref, self->top_frame, py_frame, fr)))
-            return false;
-
-        *out_lasti = (uintptr_t)(unsigned int)V_FIELD(int, fr, py_frame, o_lasti);
-        *out_code  = V_FIELD(raddr_t, fr, py_frame, o_code);
+    if (V_MIN(3, 11) && !V_MIN(3, 13) && isvalid(curr)) {
+        // 3.11-3.12: top_frame is a CFrame pointer.
+        PyCFrame cframe;
+        if (fail(copy_py(proc->ref, curr, py_cframe, cframe)))
+            return 0;
+        curr = V_FIELD(raddr_t, cframe, py_cframe, o_current_frame);
     }
 
-    return true;
+    for (int depth = 0; isvalid(curr); depth++) {
+        raddr_t code, instr, next;
+        if (depth >= MAX_STACK_SIZE)
+            return 0;
+
+        if (V_MIN(3, 11)) {
+            void* frame = isvalid(self->stack) ? stack_chunk__resolve(self->stack, curr, py_v->py_iframe.size) : NULL;
+            if (!isvalid(frame)) {
+                if (n_outside < 4)
+                    outside[n_outside++] = curr;
+                for (int i = 0; !isvalid(frame) && i < _n_outside; i++)
+                    if (_outside_read[i].len && _outside_read[i].addr == curr)
+                        frame = _outside[i];
+            }
+            if (!isvalid(frame)) {
+                if (fail(copy_py(proc->ref, curr, py_iframe, fi)))
+                    return 0;
+                frame = &fi;
+            }
+            code  = V_FIELD_PTR(raddr_t, frame, py_iframe, o_code);
+            instr = V_FIELD_PTR(raddr_t, frame, py_iframe, o_prev_instr);
+            next  = V_FIELD_PTR(raddr_t, frame, py_iframe, o_previous);
+            // Strip the _PyStackRef tag bits (see _py_thread__push_local_iframe).
+            if (proc->free_threaded)
+                code = (raddr_t)((uintptr_t)code & ~(uintptr_t)3);
+            else if (V_MIN(3, 15))
+                code = (raddr_t)((uintptr_t)code & ~(uintptr_t)1);
+        } else {
+            PyFrameObject fr;
+            if (fail(copy_py(proc->ref, curr, py_frame, fr)))
+                return 0;
+            code  = V_FIELD(raddr_t, fr, py_frame, o_code);
+            instr = (raddr_t)(uintptr_t)(unsigned int)V_FIELD(int, fr, py_frame, o_lasti);
+            next  = V_FIELD(raddr_t, fr, py_frame, o_back);
+        }
+
+        if (next == curr)
+            return 0;
+
+        hash = _stack_id_mix(hash, (uintptr_t)curr);
+        hash = _stack_id_mix(hash, (uintptr_t)code);
+        hash = _stack_id_mix(hash, (uintptr_t)instr);
+        curr = next;
+    }
+
+    memcpy(entry->outside, outside, sizeof(outside));
+
+    return hash ? hash : 1;
 }
 
 // ----------------------------------------------------------------------------
@@ -353,7 +405,8 @@ _py_thread__push_iframe(py_thread_t* self, raddr_t* prev) {
         _stack_chunk_count++;
 #endif
 
-        void* resolved_addr = isvalid(self->stack) ? stack_chunk__resolve(self->stack, raddr) : NULL;
+        void* resolved_addr
+            = isvalid(self->stack) ? stack_chunk__resolve(self->stack, raddr, self->proc->py_v->py_iframe.size) : NULL;
         if (isvalid(resolved_addr)) {
             return _py_thread__push_local_iframe(self, resolved_addr, prev);
         }
@@ -369,8 +422,6 @@ _py_thread__push_iframe(py_thread_t* self, raddr_t* prev) {
 // ----------------------------------------------------------------------------
 static inline int
 _py_thread__unwind_frame_stack(py_thread_t* self) {
-    V_DESC(self->proc->py_v);
-
     raddr_t prev = self->top_frame;
 
     while (isvalid(prev)) {
@@ -386,17 +437,6 @@ _py_thread__unwind_frame_stack(py_thread_t* self) {
             log_d("Circular frame reference detected");
             FAIL;
         }
-
-        // Up-stack optimisation: repeat the previous stack if the next frame
-        // matches the previous sample's top frame. Only for non-native samples.
-        if (!pargs_native && !isvalid(self->asyncio_task) && isvalid(prev) && prev == self->prev_top.frame) {
-            PyFrameObject fr;
-            if (success(copy_py(self->proc->ref, prev, py_frame, fr))
-                && (uintptr_t)(unsigned int)V_FIELD(int, fr, py_frame, o_lasti) == self->prev_top.lasti) {
-                stack_py_push_repeat();
-                SUCCESS;
-            }
-        }
     }
 
     SUCCESS;
@@ -405,10 +445,6 @@ _py_thread__unwind_frame_stack(py_thread_t* self) {
 // ----------------------------------------------------------------------------
 static inline int
 _py_thread__unwind_iframe_stack(py_thread_t* self, raddr_t iframe_raddr) {
-    V_DESC(self->proc->py_v);
-
-    V_ALLOCA(iframe, fi);
-
     raddr_t curr = iframe_raddr;
 
     while (isvalid(curr)) {
@@ -425,25 +461,6 @@ _py_thread__unwind_iframe_stack(py_thread_t* self, raddr_t iframe_raddr) {
         if (stack_has_cycle()) {
             log_d("Circular frame reference detected");
             FAIL;
-        }
-
-        // Up-stack optimisation: repeat the previous stack if a frame matches
-        // the previous sample's top frame. Only for non-native samples, and
-        // not while the thread runs an asyncio task: its frames must be split
-        // off (see py_asyncio__scan_task_list), which can't be done if they
-        // are in the part of the stack this would repeat.
-        if (!pargs_native && !isvalid(self->asyncio_task) && isvalid(curr) && curr == self->prev_top.frame) {
-            uintptr_t lasti = LASTI_UNSET;
-            void*     local = stack_chunk__resolve(self->stack, curr);
-            if (isvalid(local)) {
-                lasti = *(uintptr_t*)((char*)local + py_v->py_iframe.o_prev_instr);
-            } else if (success(copy_py(self->proc->ref, curr, py_iframe, fi))) {
-                lasti = V_FIELD(uintptr_t, fi, py_iframe, o_prev_instr);
-            }
-            if (lasti == self->prev_top.lasti) {
-                stack_py_push_repeat();
-                SUCCESS;
-            }
         }
     }
 
@@ -485,8 +502,14 @@ _py_thread__read_remote(py_thread_t* self, raddr_t addr) {
 
     self->stack       = NULL;
     self->stack_raddr = NULL;
+    self->stack_top   = NULL;
     if (V_MIN(3, 11)) {
         self->stack_raddr = V_FIELD(raddr_t, ts, py_thread, o_stack);
+        // datastack_top, the end of the part of the chunk in use, follows
+        // datastack_chunk on all versions.
+        offset_t o_top    = py_v->py_thread.o_stack + sizeof(raddr_t);
+        if (o_top + sizeof(raddr_t) <= py_v->py_thread.size)
+            self->stack_top = *(raddr_t*)((char*)ts + o_top);
     }
 
     self->addr      = addr;
@@ -558,8 +581,25 @@ py_thread__read_remote(py_thread_t* self, raddr_t addr) {
 static inline void
 _py_thread__load_stack(py_thread_t* self) {
     if (!isvalid(self->stack) && isvalid(self->stack_raddr)) {
-        self->stack = stack_chunk_new(self->proc->ref, self->stack_raddr);
+        self->stack = stack_chunk_new(self->proc->ref, self->stack_raddr, self->stack_top, NULL, 0);
     }
+}
+
+// ----------------------------------------------------------------------------
+static inline void
+_py_thread__load_stack_with(py_thread_t* self, thread_tracker_entry_t* entry) {
+    size_t size = self->proc->py_v->py_iframe.size;
+
+    _n_outside = 0;
+    for (int i = 0; i < 4 && size <= sizeof(_outside[0]) && isvalid(entry->outside[i]); i++, _n_outside++)
+        _outside_read[i] = (mem_chunk_t){entry->outside[i], _outside[i], size};
+
+    if (!isvalid(self->stack_raddr))
+        _n_outside = 0;
+    else
+        self->stack = stack_chunk_new(self->proc->ref, self->stack_raddr, self->stack_top, _outside_read, _n_outside);
+    if (!isvalid(self->stack))
+        _n_outside = 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -594,7 +634,9 @@ py_thread__read_with_stack_remote(py_thread_t* self, raddr_t addr, thread_tracke
     if (fail(_py_thread__read_remote(self, addr)))
         FAIL;
 
-    self->is_repeat = false;
+    self->is_repeat     = false;
+    self->stack_hash    = 0;
+    self->tracker_entry = NULL;
 
     if (!isvalid(tracker)) {
         _py_thread__read_asyncio_task(self);
@@ -615,32 +657,12 @@ py_thread__read_with_stack_remote(py_thread_t* self, raddr_t addr, thread_tracke
         );
     }
 
-    V_DESC(self->proc->py_v);
-
-    // Read the top frame once; extract lasti + code for the repeat check.
-    // For Python < 3.11 heap-allocated frame objects can be freed and
-    // reallocated at the same address; verify the code object too.
-    // For >= 3.11 frames live in a stack chunk with variable sizing, so
-    // address collisions are rare enough that the frame check alone suffices.
-    void*     top_code  = NULL;
-    uintptr_t top_lasti = LASTI_UNSET;
-
-    if (_py_thread__read_top_frame_identity(self, &top_lasti, &top_code)) {
-        if (entry->top.frame == self->top_frame && top_lasti == entry->top.lasti
-            && (V_MIN(3, 11) || top_code == entry->top.code)) {
-            self->is_repeat = true;
-            _py_thread__read_asyncio_task(self);
-            SUCCESS;
-        }
-    }
-
-    // Expose the previous top for partial-repeat detection during unwinding.
-    self->prev_top = entry->top;
-
-    _py_thread__load_stack(self);
+    _py_thread__load_stack_with(self, entry);
     _py_thread__read_asyncio_task(self);
 
-    entry->top = (py_frame_id_t){self->top_frame, top_code, top_lasti};
+    self->tracker_entry = entry;
+    self->stack_hash    = _py_thread__stack_id(self, entry);
+    self->is_repeat     = self->stack_hash && self->stack_hash == entry->stack_hash;
 
     SUCCESS;
 }
@@ -678,17 +700,15 @@ py_thread__unwind(py_thread_t* self) {
         if (stack_native_top() == (frame_t*)EVAL_FRAME_MAGIC) {
             // Sentinel present: consume it so the emit loop only sees real frames.
             (void)stack_native_pop();
-        } else if (self->is_repeat) {
-            // Python stack marked as repeat but _PyEval_EvalFrameDefault was not
-            // found on the native stack.  The thread is momentarily outside the
-            // eval loop (GIL handoff, C-extension call chain that doesn't pass
-            // through the eval frame at this instant).  Emit collected native
-            // frames only, and force a full Python unwind next sample to avoid
-            // cascading empty stacks via MOJO_STACK_REPEAT.
-            self->is_repeat               = false;
-            thread_tracker_entry_t* entry = thread_tracker__get_or_create(self->proc->thread_tracker, self->tid);
-            if (isvalid(entry))
-                entry->top.frame = NULL;
+        } else {
+            // _PyEval_EvalFrameDefault was not found on the native stack.  The
+            // thread is momentarily outside the eval loop (GIL handoff,
+            // C-extension call chain that doesn't pass through the eval frame
+            // at this instant), so no Python frames are emitted.  Don't repeat
+            // this stack, nor have the next one repeat it, to avoid cascading
+            // empty stacks via MOJO_STACK_REPEAT.
+            self->is_repeat  = false;
+            self->stack_hash = 0;
         }
     }
 
@@ -698,8 +718,8 @@ py_thread__unwind(py_thread_t* self) {
     stack_reset();
 
     if (self->is_repeat) {
-        // The top frame is the same as the previous sample, so we can skip
-        // unwinding and just push a repeat marker.
+        // The stack is the same as the one last emitted in full, so we can
+        // skip unwinding and just push a repeat marker.
         stack_py_push_repeat();
     } else if (isvalid(self->top_frame)) {
         // Ensure the stack chunk is loaded before unwinding
@@ -723,6 +743,10 @@ py_thread__unwind(py_thread_t* self) {
     if (fail(_py_thread__resolve_thread_py_stack(self))) {
         error = true;
     }
+
+    // A stack is only repeated if it was emitted in full.
+    if (isvalid(self->tracker_entry))
+        self->tracker_entry->stack_hash = error ? 0 : self->stack_hash;
 
     if (error)
         stats_count_error();
@@ -803,6 +827,7 @@ py_thread_free(void) {
 
     stack_deallocate();
     task_stack_deallocate();
+    stack_chunk__free_scratch();
 
     _py_thread_free_native();
 }

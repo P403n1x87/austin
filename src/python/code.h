@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include <stdint.h>
+
 #include "object.h"
 
 // ---- code.h ----------------------------------------------------------------

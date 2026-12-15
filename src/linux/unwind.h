@@ -132,7 +132,10 @@
 
 // How a register's value is recovered from the caller's frame.
 typedef enum {
-    REG_UNDEF,      // not saved / don't care
+    REG_UNSET,      // no rule: the register still holds the caller's value, e.g.
+                    // the return address is still in the link register
+    REG_UNDEF,      // explicitly undefined: for the return address, it marks
+                    // the outermost frame
     REG_SAME,       // unchanged from callee
     REG_CFA_OFFSET, // *(CFA + offset)
 } cfi_reg_rule_t;
@@ -338,7 +341,7 @@ _cfi_eval(
                 if (initial_row)
                     row->regs[reg] = initial_row->regs[reg];
                 else
-                    row->regs[reg].kind = REG_UNDEF;
+                    row->regs[reg].kind = REG_UNSET;
             }
             continue;
         }
@@ -414,7 +417,7 @@ _cfi_eval(
                 if (initial_row)
                     row->regs[reg] = initial_row->regs[reg];
                 else
-                    row->regs[reg].kind = REG_UNDEF;
+                    row->regs[reg].kind = REG_UNSET;
             }
             break;
         }
@@ -942,12 +945,19 @@ _cfi_parse_cie_full(
 
 // Binary-search the FDE index for the entry covering target_pc, then evaluate.
 // Returns true on success and writes the CFI row to *out.
+//
+// A return address points just after its call instruction, which can be the
+// last one of the function (e.g. a call to a noreturn function), so callers'
+// rules are those at the instruction before it. The innermost frame's pc is
+// the instruction about to run, so its rules are those at the pc itself:
+// looking just before it would miss e.g. the effect of a push that has just
+// run.
 static bool
-_cfi_find_and_eval(cfi_cache_entry_t* ce, uintptr_t target_pc, cfi_row_t* out) {
+_cfi_find_and_eval(cfi_cache_entry_t* ce, uintptr_t target_pc, bool pc_is_return_address, cfi_row_t* out) {
     if (target_pc == 0 || ce->fde_count == 0)
         return false;
 
-    uintptr_t lookup_pc = target_pc - 1;
+    uintptr_t lookup_pc = pc_is_return_address ? target_pc - 1 : target_pc;
 
     // Binary search: find the last FDE with pc_begin <= lookup_pc.
     size_t lo = 0, hi = ce->fde_count;
@@ -1001,7 +1011,7 @@ _cfi_find_and_eval(cfi_cache_entry_t* ce, uintptr_t target_pc, cfi_row_t* out) {
         cie_row.cfa_off = 0;
 #endif
         for (int i = 0; i < _CFI_MAX_REGS; i++)
-            cie_row.regs[i].kind = REG_UNDEF;
+            cie_row.regs[i].kind = REG_UNSET;
 
         if (!_cfi_eval(cie_initial_instr, cie_end, 0, UINTPTR_MAX, code_align, data_align, &cie_row, NULL))
             return false;
@@ -1022,12 +1032,14 @@ _cfi_find_and_eval(cfi_cache_entry_t* ce, uintptr_t target_pc, cfi_row_t* out) {
     if (!_cfi_eval(fde->fde_instrs, fde->fde_end, fde->pc_begin, lookup_pc, code_align, data_align, out, &cie_row))
         return false;
 
-    if (out->regs[_CFI_RA_REG].kind == REG_UNDEF) {
-        out->regs[_CFI_RA_REG].kind = REG_CFA_OFFSET;
 #if defined(__x86_64__)
+    // On x86-64 call pushes the return address, so without a rule it is just
+    // below the CFA. On aarch64 it stays in the link register (see cfi_step).
+    if (out->regs[_CFI_RA_REG].kind == REG_UNSET) {
+        out->regs[_CFI_RA_REG].kind   = REG_CFA_OFFSET;
         out->regs[_CFI_RA_REG].offset = -8;
-#endif
     }
+#endif
     return true;
 }
 
@@ -1037,6 +1049,13 @@ _cfi_find_and_eval(cfi_cache_entry_t* ce, uintptr_t target_pc, cfi_row_t* out) {
 
 // cfi_step: given the current pc/sp/fp of a ptrace-stopped thread, use
 // .eh_frame CFI to find the caller's pc and sp.
+//
+// pc_is_return_address is false for the innermost frame, whose pc is the
+// thread's actual program counter, and true for every caller. *sp is 0 when
+// the stack pointer isn't known, in which case rules that need it fail. lr is
+// the link register's value for the innermost frame on aarch64, and 0 when
+// unknown: a frame whose return address is still in it can only be stepped
+// out of with it.
 //
 // Arguments:
 //   pid                       — the target process
@@ -1050,8 +1069,8 @@ _cfi_find_and_eval(cfi_cache_entry_t* ce, uintptr_t target_pc, cfi_row_t* out) {
 // Returns true if a step was successfully taken.
 static bool
 cfi_step(
-    pid_t pid, vm_range_tree_t* maps_tree, uintptr_t* pc, uintptr_t* sp, uintptr_t* fp, const uint8_t* stack_buf,
-    uintptr_t stack_buf_base, size_t stack_buf_size
+    pid_t pid, vm_range_tree_t* maps_tree, uintptr_t* pc, bool pc_is_return_address, uintptr_t lr, uintptr_t* sp,
+    uintptr_t* fp, const uint8_t* stack_buf, uintptr_t stack_buf_base, size_t stack_buf_size
 ) {
     vm_range_t* range = vm_range_tree__find(maps_tree, *pc);
     if (!range)
@@ -1074,12 +1093,13 @@ cfi_step(
         _cfi_build_index(ce);
 
     cfi_row_t row;
-    if (!_cfi_find_and_eval(ce, *pc, &row))
+    if (!_cfi_find_and_eval(ce, *pc, pc_is_return_address, &row))
         return false;
 
-    // Compute CFA.
+    // Compute CFA. A null *sp means the stack pointer isn't known, e.g. after
+    // following a frame-pointer record.
     uintptr_t reg_val;
-    if (row.cfa_reg == _CFI_SP_REG) {
+    if (row.cfa_reg == _CFI_SP_REG && *sp) {
         reg_val = *sp;
     } else if (row.cfa_reg == _CFI_FP_REG) {
         reg_val = *fp;
@@ -1088,13 +1108,26 @@ cfi_step(
     }
     uintptr_t cfa = (uintptr_t)((intptr_t)reg_val + row.cfa_off);
 
-    // Recover return address from *(CFA + ra_offset).
-    if (row.regs[_CFI_RA_REG].kind != REG_CFA_OFFSET)
+    // The return address is either saved on the stack, or still in the link
+    // register, e.g. in a leaf function on aarch64. An undefined one marks the
+    // outermost frame.
+    cfi_reg_rule_t ra_kind   = row.regs[_CFI_RA_REG].kind;
+    bool           ra_in_reg = ra_kind == REG_UNSET || ra_kind == REG_SAME;
+    if (ra_in_reg ? lr == 0 : ra_kind != REG_CFA_OFFSET)
+        return false;
+
+    // The caller's frame is further up the stack: anything else isn't a
+    // frame of this stack. A frame that keeps its return address in a register
+    // might not use the stack at all.
+    if (*sp && (ra_in_reg ? cfa < *sp : cfa <= *sp))
         return false;
 
     uintptr_t ra_addr = (uintptr_t)((intptr_t)cfa + row.regs[_CFI_RA_REG].offset);
     uintptr_t new_pc  = 0;
-    uintptr_t new_fp  = 0;
+    // The frame pointer is callee-saved: a frame that doesn't save it leaves
+    // the caller's value in place, which the caller might need to compute its
+    // CFA (e.g. CFA = RBP + 16 when it was built with frame pointers).
+    uintptr_t new_fp  = *fp;
 
     bool      fp_saved = row.regs[_CFI_FP_REG].kind == REG_CFA_OFFSET;
     uintptr_t fp_addr  = fp_saved ? (uintptr_t)((intptr_t)cfa + row.regs[_CFI_FP_REG].offset) : 0;
@@ -1107,7 +1140,19 @@ cfi_step(
     bool ra_in_buf = _IN_SBUF(ra_addr);
     bool fp_in_buf = fp_saved && _IN_SBUF(fp_addr);
 
-    if (ra_in_buf) {
+    if (ra_in_reg) {
+        new_pc = lr;
+        if (fp_saved) {
+            if (fp_in_buf)
+                _SBUF_READ(fp_addr, &new_fp);
+            else {
+                struct iovec l = {.iov_base = &new_fp, .iov_len = sizeof(new_fp)};
+                struct iovec r = {.iov_base = (void*)fp_addr, .iov_len = sizeof(new_fp)};
+                if (process_vm_readv(pid, &l, 1, &r, 1, 0) != (ssize_t)sizeof(new_fp)) // GCOV_EXCL_LINE
+                    new_fp = 0;                                                        // GCOV_EXCL_LINE
+            }
+        }
+    } else if (ra_in_buf) {
         // Fast path: RA (and possibly FP) served from the prefetched stack page —
         // no syscall needed for the common case of a shallow native stack.
         _SBUF_READ(ra_addr, &new_pc);
@@ -1117,7 +1162,9 @@ cfi_step(
             else {
                 struct iovec l = {.iov_base = &new_fp, .iov_len = sizeof(new_fp)};
                 struct iovec r = {.iov_base = (void*)fp_addr, .iov_len = sizeof(new_fp)};
-                process_vm_readv(pid, &l, 1, &r, 1, 0); // best effort; FP failure is tolerable
+                // Best effort; FP failure is tolerable.
+                if (process_vm_readv(pid, &l, 1, &r, 1, 0) != (ssize_t)sizeof(new_fp)) // GCOV_EXCL_LINE
+                    new_fp = 0;                                                        // GCOV_EXCL_LINE
             }
         }
     } else if (fp_saved) {
@@ -1133,6 +1180,8 @@ cfi_step(
         ssize_t n = process_vm_readv(pid, local, 2, remote, 2, 0);
         if (n < (ssize_t)sizeof(new_pc))
             return false;
+        if (n < (ssize_t)(sizeof(new_pc) + sizeof(new_fp))) // GCOV_EXCL_LINE
+            new_fp = 0;                                     // GCOV_EXCL_LINE
     } else {
         // Fallback: RA only.
         struct iovec local  = {.iov_base = &new_pc, .iov_len = sizeof(new_pc)};

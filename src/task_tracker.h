@@ -38,6 +38,9 @@
 // waiter_fp is a cheap fingerprint of task_awaited_by (the single waiter
 // pointer, or a fold of the waiter set's table/mask/count), enough to
 // detect additions/removals/replacements without reading every element.
+// When a waiter is a plain Future rather than a Task, the fingerprints of
+// the awaited_by of every Future met on the way to the waiting tasks are
+// folded in too.
 
 #pragma once
 
@@ -63,6 +66,10 @@ typedef struct {
     uintptr_t       task;      // remote address of the TaskObj (key)
     task_frame_id_t top;       // pre-unwind coroutine frame identity
     uintptr_t       waiter_fp; // cheap fingerprint of task_awaited_by; 0 = no waiters
+    // Whether the waiters were last resolved through a plain Future (e.g. the
+    // one gather() returns), whose own waiters can change while the task's
+    // don't, so waiter_fp also covers those and must be recomputed every time.
+    bool            waiter_via_future;
     unsigned int    last_gen;
     // Cached MOJO_TASK_STACK name key from the last successful resolution (0
     // = never resolved).
@@ -105,15 +112,30 @@ typedef struct {
     bool            reported;
 } task_tracker_entry_t;
 
+// The tasks a plain Future waiter resolves to (see py_asyncio.c), kept for
+// the rest of the sweep: every child of a gather() waits on the same Future,
+// so it needn't be walked again for each of them. Direct-mapped by address.
+#define FUTURE_CACHE_SIZE  128 // power of 2
+#define FUTURE_CACHE_TASKS 4
+
 typedef struct {
-    lookup_t*    by_task; // task address -> heap-allocated task_tracker_entry_t*
-    size_t       count;   // live entry count; tracked here so MAX_TASK_TRACKER
-                          // can be enforced without reaching into lookup_t
-    unsigned int sample_gen;
+    uintptr_t    future; // remote address of the Future (0 = empty)
+    unsigned int gen;    // sample_gen this was resolved in
+    unsigned int n;
+    uint64_t     fp; // fingerprint of the Future's own waiters, transitively
+    uintptr_t    tasks[FUTURE_CACHE_TASKS];
+} future_cache_entry_t;
+
+typedef struct {
+    lookup_t*            by_task; // task address -> heap-allocated task_tracker_entry_t*
+    size_t               count;   // live entry count; tracked here so MAX_TASK_TRACKER
+                                  // can be enforced without reaching into lookup_t
+    unsigned int         sample_gen;
     // Whether every task list walked this sweep was walked in full. A walk
     // cut short (e.g. by a node being unlinked as it is read) doesn't touch
     // the tasks it didn't reach, which must not be taken for gone.
-    bool         scan_complete;
+    bool                 scan_complete;
+    future_cache_entry_t futures[FUTURE_CACHE_SIZE];
 } task_tracker_t;
 
 /**

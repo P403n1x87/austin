@@ -184,6 +184,7 @@ get_native_frame(const char* file_name, bfd_vma addr, key_dt frame_key) {
 #include <elf.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -214,14 +215,31 @@ typedef Elf32_Sym  _Elf_Sym;
 
 typedef struct {
     uintptr_t addr;     // runtime address (on-disk value + ASLR slide)
+    uintptr_t size;     // size of the symbol, 0 if unknown
     uint32_t  name_off; // byte offset into sym_table_t.strtab
 } _sym_t;
+
+#define _MAX_PLT_SECTIONS 4
 
 typedef struct {
     _sym_t* entries;
     size_t  count;
     char*   strtab; // owned copy of the ELF string table
+    // Runtime address ranges of the PLT sections, whose stubs have no symbols.
+    struct {
+        uintptr_t lo, hi;
+    } plt[_MAX_PLT_SECTIONS];
+    int plt_count;
 } sym_table_t;
+
+// ----------------------------------------------------------------------------
+// Whether a symbol is an ARM/AArch64 mapping symbol ($a, $t, $x, $d, optionally
+// followed by a dot and a suffix), which marks the start of code or data, not
+// a function.
+static inline bool
+_is_mapping_symbol(const char* name) {
+    return name[0] == '$' && name[1] != '\0' && strchr("atxd", name[1]) != NULL && (name[2] == '\0' || name[2] == '.');
+}
 
 static hash_table_t* _sym_cache = NULL;
 static sym_table_t   _no_syms_sentinel;
@@ -318,7 +336,7 @@ _build_sym_table(const void* map, size_t map_size, intptr_t slide) {
         if (elfsyms[i].st_shndx == SHN_UNDEF || elfsyms[i].st_value == 0)
             continue;
         uint32_t noff = elfsyms[i].st_name;
-        if (noff >= strsize || strtab[noff] == '\0')
+        if (noff >= strsize || strtab[noff] == '\0' || _is_mapping_symbol(strtab + noff))
             continue;
         count++;
     }
@@ -344,10 +362,11 @@ _build_sym_table(const void* map, size_t map_size, intptr_t slide) {
         if (elfsyms[i].st_shndx == SHN_UNDEF || elfsyms[i].st_value == 0)
             continue;
         uint32_t noff = elfsyms[i].st_name;
-        if (noff >= strsize || strtab[noff] == '\0')
+        if (noff >= strsize || strtab[noff] == '\0' || _is_mapping_symbol(strtab + noff))
             continue;
 
         entries[idx].addr     = (uintptr_t)((intptr_t)elfsyms[i].st_value + slide);
+        entries[idx].size     = (uintptr_t)elfsyms[i].st_size;
         entries[idx].name_off = noff;
         idx++;
     }
@@ -361,9 +380,28 @@ _build_sym_table(const void* map, size_t map_size, intptr_t slide) {
         return NULL;
     } // GCOV_EXCL_STOP
 
-    table->entries = entries;
-    table->count   = count;
-    table->strtab  = owned_strtab;
+    table->entries   = entries;
+    table->count     = count;
+    table->strtab    = owned_strtab;
+    table->plt_count = 0;
+
+    // Record the PLT sections (.plt, .plt.sec, .plt.got, ...).
+    if (ehdr->e_shstrndx < ehdr->e_shnum) {
+        const _Elf_Shdr* shstr = &shdrs[ehdr->e_shstrndx];
+        if (shstr->sh_offset + shstr->sh_size <= map_size) {
+            const char* names = (const char*)map + shstr->sh_offset;
+            for (uint16_t i = 0; i < ehdr->e_shnum && table->plt_count < _MAX_PLT_SECTIONS; i++) {
+                if (shdrs[i].sh_name >= shstr->sh_size || shdrs[i].sh_addr == 0)
+                    continue;
+                const char* name = names + shdrs[i].sh_name;
+                if (strncmp(name, ".plt", 4) == 0 && (name[4] == '\0' || name[4] == '.')) {
+                    table->plt[table->plt_count].lo = (uintptr_t)((intptr_t)shdrs[i].sh_addr + slide);
+                    table->plt[table->plt_count].hi = table->plt[table->plt_count].lo + shdrs[i].sh_size;
+                    table->plt_count++;
+                }
+            }
+        }
+    }
 
     log_d("addr2line: loaded %zu symbols (slide=%" PRIdPTR ")", count, slide);
     return table;
@@ -391,6 +429,10 @@ _load_sym_table(const char* path, uintptr_t load_base) {
 
 static const char*
 _lookup_sym(sym_table_t* table, uintptr_t pc) {
+    for (int i = 0; i < table->plt_count; i++)
+        if (pc >= table->plt[i].lo && pc < table->plt[i].hi)
+            return "<plt>";
+
     if (table->count == 0)
         return NULL;
 
@@ -404,6 +446,12 @@ _lookup_sym(sym_table_t* table, uintptr_t pc) {
     }
 
     if (table->entries[lo].addr > pc)
+        return NULL;
+
+    // Past the end of the nearest symbol, e.g. in a function that only has
+    // a local symbol in a stripped library: its name is unknown, not that of
+    // the symbol before it.
+    if (table->entries[lo].size && pc - table->entries[lo].addr >= table->entries[lo].size)
         return NULL;
 
     return table->strtab + table->entries[lo].name_off;

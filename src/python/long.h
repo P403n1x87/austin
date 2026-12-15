@@ -29,6 +29,8 @@
 
 #include <stdint.h>
 
+#include "object.h"
+
 // ---- Include/cpython/longintrepr.h -----------------------------------------
 // CPython uses PYLONG_BITS_IN_DIGIT = 30 on 64-bit targets (digit = uint32_t)
 // and PYLONG_BITS_IN_DIGIT = 15 on 32-bit targets (digit = uint16_t).

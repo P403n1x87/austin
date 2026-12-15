@@ -20,6 +20,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+// Part of py_thread.c, which includes it after defining the private state
+// that it uses (_native_buf). Not meant to be included anywhere else.
+
 #pragma once
 
 #include <libproc.h>
@@ -35,6 +38,7 @@
 #include "../resources.h"
 #include "../stack.h"
 
+#include "common.h"
 #include "dyld_cache.h"
 
 // ---- Platform-specific static variables ------------------------------------
