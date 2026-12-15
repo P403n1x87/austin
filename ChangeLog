@@ -14,6 +14,9 @@
   or asyncio.as_completed() missing from the task tree on CPython 3.14.11, 3.15.3
   and later.
 
+  Bugfix: fixed some samples being reported with the callers of an earlier call
+  of the same function, e.g. while it was blocked in a call.
+
 
 2026-10-27 v4.1.0
 

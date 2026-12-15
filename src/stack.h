@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -262,42 +263,94 @@ stack_py_shift_left(ssize_t cut) {
 typedef struct stack_chunk {
     raddr_t             origin;
     _PyStackChunk*      data;
+    size_t              size; // bytes of data that can be used
     struct stack_chunk* previous;
+    bool                scratch; // see _stack_chunk__scratch
 } stack_chunk_t;
+
+// Bounds against garbage read from a changing target (as CPython's own
+// remote sampler does).
+#define STACK_CHUNK_MAX_SIZE  (16 << 20)
+#define STACK_CHUNK_MAX_DEPTH 256
+
+static inline stack_chunk_t*
+_stack_chunk_new(proc_ref_t pref, raddr_t origin, raddr_t top, mem_chunk_t* extra, int n_extra, int depth);
+
+// ----------------------------------------------------------------------------
+// A chunk, with its data, reused for the first copy of each sample, to save
+// allocations. NULL if it is in use (or can't grow); release returns it.
+static stack_chunk_t _scratch_chunk  = {.scratch = true};
+static size_t        _scratch_cap    = 0;
+static bool          _scratch_in_use = false;
+
+static inline stack_chunk_t*
+_stack_chunk__scratch(size_t size, bool release) {
+    if (release || _scratch_in_use) {
+        _scratch_in_use = _scratch_in_use && !release;
+        return NULL;
+    }
+    if (size > _scratch_cap) {
+        void* data = realloc(_scratch_chunk.data, size);
+        if (!isvalid(data)) // GCOV_EXCL_LINE
+            return NULL;    // GCOV_EXCL_LINE
+        _scratch_chunk.data = (_PyStackChunk*)data;
+        _scratch_cap        = size;
+    }
+    _scratch_chunk.previous = NULL;
+    _scratch_in_use         = true;
+    return &_scratch_chunk;
+}
+
+// Free the scratch chunk's data, e.g. on shutdown.
+static inline void
+stack_chunk__free_scratch(void) {
+    sfree(_scratch_chunk.data);
+    _scratch_cap    = 0;
+    _scratch_in_use = false;
+}
 
 // ----------------------------------------------------------------------------
 static inline stack_chunk_t*
-stack_chunk_new(proc_ref_t pref, raddr_t origin) {
-    _PyStackChunk original_chunk = {0};
-
-    if (!isvalid(origin)) {
-        set_error(NULL, "Invalid origin address for stack chunk");
-        FAIL_PTR;
-    }
-
-    if (copy_datatype(pref, origin, original_chunk))
-        FAIL_PTR;
-
-    stack_chunk_t* chunk = (stack_chunk_t*)calloc(1, sizeof(stack_chunk_t));
+_stack_chunk__copy(proc_ref_t pref, raddr_t origin, size_t size, mem_chunk_t* extra, int n_extra, int depth) {
+    stack_chunk_t* chunk = depth == 0 ? _stack_chunk__scratch(size, false) : NULL;
+    if (!isvalid(chunk) && isvalid(chunk = (stack_chunk_t*)calloc(1, sizeof(stack_chunk_t))))
+        chunk->data = (_PyStackChunk*)malloc(size);
     if (!isvalid(chunk)) { // GCOV_EXCL_START
         set_error(MALLOC, "Cannot allocate memory for stack chunk");
         FAIL_PTR;
     } // GCOV_EXCL_STOP
 
-    chunk->data = (_PyStackChunk*)malloc(original_chunk.size);
     if (!isvalid(chunk->data)) { // GCOV_EXCL_START
         set_error(MALLOC, "Cannot allocate memory for stack chunk data");
         FAIL_GOTO(fail);
     } // GCOV_EXCL_STOP
 
-    if (copy_memory(pref, origin, original_chunk.size, chunk->data)) { // GCOV_EXCL_START
-        FAIL_GOTO(fail);
-    } // GCOV_EXCL_STOP
+    // Read the extra chunks with the same system call, if possible. Those
+    // that couldn't be read get a zero length.
+    mem_chunk_t chunks[MEM_CHUNKS_MAX] = {
+        {origin, chunk->data, size}
+    };
+    for (int i = 0; i < n_extra && i < MEM_CHUNKS_MAX - 1; i++)
+        chunks[i + 1] = extra[i];
+    if (n_extra <= 0 || n_extra >= MEM_CHUNKS_MAX || fail(copy_memory_chunks(pref, chunks, n_extra + 1))) {
+        for (int i = 0; i < n_extra; i++)
+            extra[i].len = 0;
+        if (copy_memory(pref, origin, size, chunk->data)) { // GCOV_EXCL_START
+            FAIL_GOTO(fail);
+        } // GCOV_EXCL_STOP
+    }
 
     chunk->origin = origin;
+    // A torn read can give the top of another chunk, so don't go past the end
+    // of this one, as its copied header tells.
+    chunk->size   = chunk->data->size < size ? chunk->data->size : size;
 
-    if (original_chunk.previous != NULL) { // GCOV_EXCL_START
-        chunk->previous = stack_chunk_new(pref, original_chunk.previous);
+    if (chunk->data->previous != NULL) { // GCOV_EXCL_START
+        if (depth >= STACK_CHUNK_MAX_DEPTH) {
+            set_error(PYOBJECT, "Too many stack chunks");
+            FAIL_GOTO(fail);
+        }
+        chunk->previous = _stack_chunk_new(pref, chunk->data->previous, NULL, NULL, 0, depth + 1);
         if (!isvalid(chunk->previous)) {
             FAIL_GOTO(fail);
         }
@@ -306,6 +359,10 @@ stack_chunk_new(proc_ref_t pref, raddr_t origin) {
     return chunk;
 
 fail: // GCOV_EXCL_START
+    if (chunk->scratch) {
+        _stack_chunk__scratch(0, true);
+        return NULL;
+    }
     sfree(chunk->data);
     sfree(chunk);
 
@@ -313,25 +370,68 @@ fail: // GCOV_EXCL_START
 } // GCOV_EXCL_STOP
 
 // ----------------------------------------------------------------------------
+// Copy the stack chunk at origin. If top, the end of the part in use, is
+// given, copy only that part, header included, with a single read, together
+// with the extra chunks, if any.
+static inline stack_chunk_t*
+_stack_chunk_new(proc_ref_t pref, raddr_t origin, raddr_t top, mem_chunk_t* extra, int n_extra, int depth) {
+    if (!isvalid(origin)) {
+        set_error(NULL, "Invalid origin address for stack chunk");
+        FAIL_PTR;
+    }
+
+    if (isvalid(top) && top > origin) {
+        uintptr_t used = (uintptr_t)top - (uintptr_t)origin;
+        if (used > offsetof(_PyStackChunk, data) && used <= STACK_CHUNK_MAX_SIZE)
+            return _stack_chunk__copy(pref, origin, (size_t)used, extra, n_extra, depth);
+    }
+
+    _PyStackChunk original_chunk = {0};
+
+    if (copy_datatype(pref, origin, original_chunk))
+        FAIL_PTR;
+
+    if (original_chunk.size <= offsetof(_PyStackChunk, data) || original_chunk.size > STACK_CHUNK_MAX_SIZE) {
+        set_error(PYOBJECT, "Invalid stack chunk size");
+        FAIL_PTR;
+    }
+
+    for (int i = 0; i < n_extra; i++)
+        extra[i].len = 0;
+
+    return _stack_chunk__copy(pref, origin, original_chunk.size, NULL, 0, depth);
+}
+
+#define stack_chunk_new(pref, origin, top, extra, n_extra) _stack_chunk_new(pref, origin, top, extra, n_extra, 0)
+
+// ----------------------------------------------------------------------------
 static inline void
 stack_chunk__destroy(stack_chunk_t* chunk) {
     if (!isvalid(chunk))
         return;
 
-    sfree(chunk->data);
     stack_chunk__destroy(chunk->previous);
+    if (chunk->scratch) {
+        _stack_chunk__scratch(0, true);
+        return;
+    }
 
+    sfree(chunk->data);
     free(chunk);
 }
 
 // ----------------------------------------------------------------------------
+// The local copy of the object of the given size at address, if all of it is
+// in a copied chunk. Offsets are compared, as a garbage address can make
+// address + size wrap around.
 static inline void*
-stack_chunk__resolve(stack_chunk_t* self, raddr_t address) {
-    if (address >= self->origin && (char*)address < (char*)self->origin + self->data->size)
-        return (char*)self->data + ((char*)address - (char*)self->origin);
+stack_chunk__resolve(stack_chunk_t* self, raddr_t address, size_t size) {
+    uintptr_t offset = (uintptr_t)address - (uintptr_t)self->origin;
+    if (address >= self->origin && size <= self->size && offset <= self->size - size)
+        return (char*)self->data + offset;
 
-    if (self->previous)                                       // GCOV_EXCL_LINE
-        return stack_chunk__resolve(self->previous, address); // GCOV_EXCL_LINE
+    if (self->previous)                                             // GCOV_EXCL_LINE
+        return stack_chunk__resolve(self->previous, address, size); // GCOV_EXCL_LINE
 
     return NULL;
 }
