@@ -7,56 +7,13 @@ import numpy as np
 from austin.events import AustinFrame
 from austin.events import AustinSample
 from austin.format.mojo import MojoStreamReader
-from scipy.stats import f
+from pyrometry.flamegraph import FlameGraph
+from pyrometry.stats import hotelling_paired_test
 
 Stack = tuple[str, float]  # (stack frames, metric)
 
 
-class AustinFlameGraph(dict):
-    def __call__(self, x) -> float:
-        return self.get(x, 0)
-
-    def __add__(self, other: "AustinFlameGraph") -> "AustinFlameGraph":
-        m = self.__class__(self)
-        for k, v in other.items():
-            n = m.setdefault(k, v.__class__()) + v
-            if not n and k in m:
-                del m[k]
-                continue
-            m[k] = n
-        return m
-
-    def __mul__(self, other: float) -> "AustinFlameGraph":
-        m = self.__class__(self)
-        for k, v in self.items():
-            n = v * other
-            if not n and k in m:
-                del m[k]
-                continue
-            m[k] = n
-        return m
-
-    def __rmul__(self, other: float) -> "AustinFlameGraph":
-        return self.__mul__(other)
-
-    def __truediv__(self, other: float) -> "AustinFlameGraph":
-        return self * (1 / other)
-
-    def __rtruediv__(self, other: float) -> "AustinFlameGraph":
-        return self.__truediv__(other)
-
-    def __sub__(self, other: "AustinFlameGraph") -> "AustinFlameGraph":
-        return self + (-other)
-
-    def __neg__(self) -> "AustinFlameGraph":
-        m = self.__class__(self)
-        for k, v in m.items():
-            m[k] = -v
-        return m
-
-    def supp(self) -> t.Set[str]:
-        return set(self.keys())
-
+class AustinFlameGraph(FlameGraph):
     def to_list(self, domain: list) -> list:
         return [self(v) for v in domain]
 
@@ -109,65 +66,55 @@ def _serialize(filename, function, line, line_end, column, column_end) -> str:
     )
 
 
-def hotelling_two_sample_test(X, Y) -> float:
-    nx, p = X.shape
-    ny, q = Y.shape
-
-    assert p == q, "X and Y must have the same dimensionality"
-
-    dof = nx + ny - p - 1
-
-    assert dof > 0, (
-        f"X ({nx}x{p}) and Y ({ny}x{q}) must have at least p ({p}) + 1 samples"
-    )
-
-    g = dof / p / (nx + ny - 2) * (nx * ny) / (nx + ny)
-
-    x_mean = np.mean(X, axis=0)
-    y_mean = np.mean(Y, axis=0)
-    delta = x_mean - y_mean
-
-    x_cov = np.cov(X, rowvar=False)
-    y_cov = np.cov(Y, rowvar=False)
-    pooled_cov = ((nx - 1) * x_cov + (ny - 1) * y_cov) / (nx + ny - 2)
-
-    # Compute the F statistic from the Hotelling T^2 statistic
-    statistic = g * delta.transpose() @ np.linalg.inv(pooled_cov) @ delta
-    f_pdf = f(p, dof)
-
-    return 1 - f_pdf.cdf(statistic)
+def line_level(fg: AustinFlameGraph) -> AustinFlameGraph:
+    # Frames equal up to line_end and columns are equivalent (paper, §2)
+    out = AustinFlameGraph()
+    for k, v in fg.items():
+        key = ";".join(frame.rsplit(":", 3)[0] for frame in k.split(";"))
+        out[key] = out(key) + v
+    return out
 
 
 def compare(
     x: t.List[AustinFlameGraph],
     y: t.List[AustinFlameGraph],
-    threshold: t.Optional[float] = None,
-) -> t.Optional[float]:
-    domain = list(set().union(*(_.supp() for _ in chain(x, y))))
+    threshold: float,
+    margin: float,
+    alpha: float,
+) -> t.Optional[t.Tuple[float, t.List[t.Tuple[str, float]]]]:
+    """Paired Hotelling T² test on the stack shares of the runs x[i] and y[i].
 
-    if threshold is not None:
-        c: t.Counter[str] = Counter()
-        for _ in chain(x, y):
-            c.update(_.supp())
-        domain = sorted([k for k, v in c.items() if v >= threshold])
+    Returns the p-value and the (stack, share shift) pairs whose simultaneous
+    interval excludes 0 and whose shift exceeds the margin. See G. Tornetta,
+    "On the Algebraic Properties of Flame Graphs", §3 (arXiv:2301.08941).
+    """
+    n = len(x)
+    xs = [fg / (fg.norm() or 1) for fg in map(line_level, x)]
+    ys = [fg / (fg.norm() or 1) for fg in map(line_level, y)]
 
-    # The Hotelling T² test requires nx + ny - p - 1 > 0, i.e. the number
-    # of dimensions (unique stacks) must be less than nx + ny - 1.  When
-    # native frames are included the stack diversity can exceed this limit.
-    # Cap the domain to the most common stacks to keep the test valid.
-    max_p = len(x) + len(y) - 2
-    if len(domain) > max_p:
-        c = c if threshold is not None else Counter()
-        if not c:
-            for _ in chain(x, y):
-                c.update(_.supp())
-        domain = [k for k, _ in c.most_common(max_p)]
+    c: t.Counter[str] = Counter()
+    for fg in chain(xs, ys):
+        c.update(fg.supp())
+    total = sum(chain(xs, ys), AustinFlameGraph())
 
-    # Nothing to compare, e.g. no stack shows up in every run.
+    # The largest frequent stacks; the rest are pooled into an "other" stack,
+    # which is left out. The intervals widen quickly as p approaches n.
+    domain = [k for k, v in c.items() if v >= threshold]
+    domain = sorted(domain, key=total, reverse=True)[: max(1, n // 3)]
+
+    # Nothing to compare, e.g. no stack shows up in enough runs.
     if not domain:
         return None
 
-    X = np.array([f.to_list(domain) for f in x], dtype=np.int64)
-    Y = np.array([f.to_list(domain) for f in y], dtype=np.int64)
+    X = np.array([a.to_list(domain) for a in xs])
+    Y = np.array([b.to_list(domain) for b in ys])
+    try:
+        mean, _, p_value, excludes_zero = hotelling_paired_test(Y, X, p_v=alpha)
+    except np.linalg.LinAlgError:  # singular covariance, e.g. constant shares
+        return None
 
-    return hotelling_two_sample_test(X, Y)
+    shifts = [
+        (k, m) for k, m, e in zip(domain, mean, excludes_zero) if e and abs(m) > margin
+    ]
+
+    return float(p_value), sorted(shifts, key=lambda s: -abs(s[1]))
