@@ -57,58 +57,13 @@
 #include "py_dict.h"
 #include "py_interp.h"
 #include "py_long.h"
+#include "py_object.h"
 #include "py_string.h"
 #include "thread_tracker.h"
 #include "version.h"
 
-// Target pointer size: 4 for 32-bit Python (py_object_size == 8), 8 otherwise.
-// Used for PyTypeObject field offsets which are all pointer-sized.
-#define _TARGET_PTR_SIZE(py_v) ((py_v)->py_object_size <= 8 ? (ssize_t)4 : (ssize_t)8)
-
-// tp_flags is at ob_type + PyObject_VAR_HEAD size + 18 ptr-sized fields.
-// PyObject_VAR_HEAD = PyObject_HEAD (py_object_size) + ob_size (1 ptr-sized field).
-#define _TP_FLAGS_OFF(py_v)      (_TARGET_PTR_SIZE(py_v) * (1 + 18) + (py_v)->py_object_size)
 // tp_dictoffset is at ob_type + PyObject_VAR_HEAD size + 33 ptr-sized fields.
 #define _TP_DICTOFFSET_OFF(py_v) (_TARGET_PTR_SIZE(py_v) * (1 + 33) + (py_v)->py_object_size)
-
-// Py_TPFLAGS_UNICODE_SUBCLASS — set on PyUnicode_Type and subclasses since CPython 3.1.
-// Used to filter non-string objects from inline-values scans without executing Python.
-#define _PY_TPFLAGS_UNICODE_SUBCLASS (1UL << 28)
-
-// Read a target-process pointer (4 or 8 bytes depending on target architecture)
-// from `addr`, zero-extended to raddr_t.  Handles cross-arch (64-bit Austin,
-// 32-bit Python) correctly.
-static inline raddr_t
-_read_tgt_ptr(proc_ref_t pref, raddr_t addr, python_v* py_v) {
-    ssize_t ps = _TARGET_PTR_SIZE(py_v);
-    if (ps == (ssize_t)sizeof(raddr_t)) {
-        raddr_t result = NULL;
-        copy_memory(pref, addr, sizeof(raddr_t), &result);
-        return result;
-    }
-    // 32-bit target pointer: read 4 bytes and zero-extend.
-    // GCOV_EXCL_START
-    uint32_t v = 0;
-    if (success(copy_memory(pref, addr, 4, &v)))
-        return (raddr_t)(uintptr_t)v;
-    return NULL;
-    // GCOV_EXCL_STOP
-}
-
-// Read ob_type from a PyObject and check Py_TPFLAGS_UNICODE_SUBCLASS.
-// Returns true if the object is a unicode string (or subclass).
-static inline bool
-_is_unicode_object(proc_ref_t pref, raddr_t obj, python_v* py_v) {
-    ssize_t ps      = _TARGET_PTR_SIZE(py_v);
-    // ob_type is the last pointer in PyObject_HEAD: at offset py_object_size - ptr_size.
-    raddr_t ob_type = _read_tgt_ptr(pref, obj + py_v->py_object_size - ps, py_v);
-    if (!isvalid(ob_type))
-        return false; // GCOV_EXCL_LINE
-    unsigned long tp_flags = 0;
-    if (fail(copy_memory(pref, ob_type + _TP_FLAGS_OFF(py_v), sizeof(tp_flags), &tp_flags)))
-        return false; // GCOV_EXCL_LINE
-    return (tp_flags & _PY_TPFLAGS_UNICODE_SUBCLASS) != 0;
-}
 
 // ----------------------------------------------------------------------------
 // Walk threading._active to find the Thread whose ident matches `tid`.
@@ -138,20 +93,17 @@ _lookup_name_in_active(proc_ref_t pref, raddr_t active_dict, long tid, python_v*
 
         // Found matching Thread object at val_obj.
 
-        // 1. Get ob_type pointer (always the last pointer in PyObject_HEAD).
-        ssize_t tps     = _TARGET_PTR_SIZE(py_v);
-        raddr_t ob_type = _read_tgt_ptr(pref, val_obj + py_v->py_object_size - tps, py_v);
-        if (!isvalid(ob_type)) { // GCOV_EXCL_START
-            log_d("thread name: ob_type NULL/read failed");
-            continue;
-        } // GCOV_EXCL_STOP
-
-        // 2. Read tp_flags.
+        // 1-2. Read the Thread object's type and its tp_flags.
         // Py_TPFLAGS_MANAGED_DICT  = 1 << 4  (3.11+)
         // Py_TPFLAGS_INLINE_VALUES = 1 << 2  (3.13+)
-        unsigned long tp_flags = 0;
-        if (fail(copy_memory(pref, ob_type + _TP_FLAGS_OFF(py_v), sizeof(tp_flags), &tp_flags)))
-            continue; // GCOV_EXCL_LINE
+        py_object_t thread_obj;
+        if (fail(py_object_read(pref, val_obj, py_v, &thread_obj))) { // GCOV_EXCL_START
+            log_d("thread name: cannot read the Thread object's type");
+            continue;
+        } // GCOV_EXCL_STOP
+        raddr_t       ob_type  = thread_obj.type;
+        unsigned long tp_flags = thread_obj.flags;
+        ssize_t       tps      = _TARGET_PTR_SIZE(py_v);
 
         // 3. Locate Thread._name.  The mechanism differs by Python version:
         //
@@ -196,8 +148,10 @@ _lookup_name_in_active(proc_ref_t pref, raddr_t active_dict, long tid, python_v*
                         cap = 32;
                     raddr_t* vals = (raddr_t*)((char*)iv_buf + offsetof(PyDictValues3_13, values[0]));
                     for (uint8_t k = 0; k < cap; k++) {
-                        raddr_t vobj = vals[k];
-                        if (!isvalid(vobj) || !_is_unicode_object(pref, vobj, py_v))
+                        raddr_t     vobj = vals[k];
+                        py_object_t value_obj;
+                        if (!isvalid(vobj) || fail(py_object_read(pref, vobj, py_v, &value_obj))
+                            || !py_object__is_str(&value_obj))
                             continue;
                         char* s = _string_remote(pref, vobj, py_v);
                         if (isvalid(s))
@@ -222,8 +176,10 @@ _lookup_name_in_active(proc_ref_t pref, raddr_t active_dict, long tid, python_v*
                         cap = 32;
                     raddr_t* slots = (raddr_t*)((char*)vbuf + 1);
                     for (uint8_t k = 0; k < cap; k++) {
-                        raddr_t vobj = slots[k];
-                        if (!isvalid(vobj) || !_is_unicode_object(pref, vobj, py_v))
+                        raddr_t     vobj = slots[k];
+                        py_object_t value_obj;
+                        if (!isvalid(vobj) || fail(py_object_read(pref, vobj, py_v, &value_obj))
+                            || !py_object__is_str(&value_obj))
                             continue; // GCOV_EXCL_LINE
                         char* s = _string_remote(pref, vobj, py_v);
                         if (isvalid(s))
@@ -251,8 +207,10 @@ _lookup_name_in_active(proc_ref_t pref, raddr_t active_dict, long tid, python_v*
                         cap = 32;
                     raddr_t* slots = (raddr_t*)((char*)vbuf + 1);
                     for (uint8_t k = 0; k < cap; k++) {
-                        raddr_t vobj = slots[k];
-                        if (!isvalid(vobj) || !_is_unicode_object(pref, vobj, py_v))
+                        raddr_t     vobj = slots[k];
+                        py_object_t value_obj;
+                        if (!isvalid(vobj) || fail(py_object_read(pref, vobj, py_v, &value_obj))
+                            || !py_object__is_str(&value_obj))
                             continue; // GCOV_EXCL_LINE
                         char* s = _string_remote(pref, vobj, py_v);
                         if (isvalid(s))

@@ -25,6 +25,8 @@
 #include "events.h"
 #include "logging.h"
 #include "mem.h"
+#include "py_long.h"
+#include "py_object.h"
 #include "py_set.h"
 #include "py_string.h"
 #include "py_thread.h"
@@ -372,17 +374,25 @@ _py_asyncio__emit_waiters(
 } // _py_asyncio__emit_waiters
 
 // ----------------------------------------------------------------------------
-// Resolve a task's name (TaskObj.task_name, a plain str -- no
-// threading._active-style indirection needed) into entry->name_key. Reuses
-// string_cache and emit_new_string like code.h's filename/scope caching.
-//
-// The cache is keyed by the str's remote address, which is only safe for as
-// long as the str is alive. That holds for the name a task still refers to,
-// so a name object already resolved for this entry is reused as is. A new one
-// may sit at the address of a since-freed name of another task though --
-// routine for short-lived tasks -- so its contents are checked against the
-// cached ones, and the key is redefined on a mismatch rather than reporting
-// the old task's name.
+// The name asyncio gives an unnamed task, whose task_name is an int counter
+// until get_name() replaces it with "Task-<counter>" (3.12+).
+static char*
+_py_asyncio__lazy_task_name(py_proc_t* self, raddr_t name_addr) {
+    long counter = py_long__read(self->ref, name_addr, self->py_v);
+    // The counter starts at 1.
+    if (counter <= 0) // GCOV_EXCL_LINE
+        return NULL;  // GCOV_EXCL_LINE
+
+    char name[32];
+    snprintf(name, sizeof(name), "Task-%ld", counter);
+    return strdup(name);
+} // _py_asyncio__lazy_task_name
+
+// ----------------------------------------------------------------------------
+// Resolve a task's name (a str, or an int counter for an unnamed task) into
+// entry->name_key, cached in string_cache by the name object's address. A
+// name object already resolved for this entry is reused as is; a new one may
+// reuse a freed name's address, so its text is checked against the cached one.
 //
 // On failure, the last known-good name is kept rather than clobbered with 0,
 // so a transient failure doesn't blank out an otherwise perfectly good name.
@@ -398,7 +408,18 @@ _py_asyncio__resolve_task_name(py_proc_t* self, raddr_t task_addr, task_tracker_
     if (entry->name_key != 0 && entry->name_addr == (uintptr_t)name_addr)
         return;
 
-    char* name_value = _string_remote(self->ref, name_addr, py_v);
+    py_object_t name_obj;
+    if (fail(py_object_read(self->ref, name_addr, py_v, &name_obj))) // GCOV_EXCL_LINE
+        return;                                                      // GCOV_EXCL_LINE
+
+    bool  lazy       = false;
+    char* name_value = NULL;
+    if (py_object__is_str(&name_obj)) {
+        name_value = _string_remote(self->ref, name_addr, py_v);
+    } else if (py_object__is_int(&name_obj)) {
+        name_value = _py_asyncio__lazy_task_name(self, name_addr);
+        lazy       = true;
+    }
     if (!isvalid(name_value))
         return;
 
@@ -425,6 +446,7 @@ _py_asyncio__resolve_task_name(py_proc_t* self, raddr_t task_addr, task_tracker_
 
     entry->name_key  = (uintptr_t)string_key;
     entry->name_addr = (uintptr_t)name_addr;
+    entry->name_lazy = lazy;
 } // _py_asyncio__resolve_task_name
 
 // _PyFrameState's numbering isn't stable across minor versions -- see the
@@ -636,14 +658,10 @@ _py_asyncio__emit_task(py_proc_t* self, py_thread_t* thread, raddr_t task_addr) 
     bool is_first_sighting = coro_read_ok && entry->identity_coro == 0;
     if (coro_read_ok) {
         bool coro_changed = entry->identity_coro != 0 && entry->identity_coro != (uintptr_t)coro_addr;
-        // A live task's name changes in two ways: an unnamed task's lazy
-        // name (a PyLong counter, never resolved as a str) becoming
-        // "Task-<n>" on first get_name(), which is still the same task; and
-        // set_name(), which is rare. So a change away from a name already
-        // resolved as a str is taken to mean a different task, at the cost
-        // of set_name() starting a new identity. Two unnamed tasks reusing
-        // the same Task/coroutine pair within one sample still go unnoticed.
-        bool name_changed = entry->identity_name != (uintptr_t)name_addr && entry->name_key != 0
+        // A new name object means a new task, unless the old name was an
+        // unnamed task's counter, which get_name() replaces with a str. A rare
+        // set_name() also starts a new identity.
+        bool name_changed = entry->identity_name != (uintptr_t)name_addr && entry->name_key != 0 && !entry->name_lazy
                          && entry->name_addr == entry->identity_name;
 
         // The old task is gone just as surely as if it had been evicted:

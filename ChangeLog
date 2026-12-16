@@ -17,6 +17,9 @@
   Bugfix: fixed some samples being reported with the callers of an earlier call
   of the same function, e.g. while it was blocked in a call.
 
+  Bugfix: fixed unnamed asyncio tasks being reported with no name or a garbled
+  one.
+
 
 2026-10-27 v4.1.0
 

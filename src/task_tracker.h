@@ -74,10 +74,10 @@ typedef struct {
     // Cached MOJO_TASK_STACK name key from the last successful resolution (0
     // = never resolved).
     uintptr_t       name_key;
-    // Remote address of the str name_key was resolved from, so that the
-    // name of a live task (which keeps its str alive) isn't re-read every
-    // time it's reported. See _py_asyncio__resolve_task_name.
+    // Remote address of the name object name_key was resolved from.
     uintptr_t       name_addr;
+    // Whether name_key comes from an unnamed task's int counter.
+    bool            name_lazy;
     // TaskObj's task_coro as of the last touch (0 = never touched). `task`
     // (the lookup key) only identifies reliably as long as its memory isn't
     // reused -- eviction runs at end-of-tick, so a freed Task replaced at
