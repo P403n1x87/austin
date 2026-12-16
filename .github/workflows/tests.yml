@@ -340,7 +340,7 @@ jobs:
           deactivate
 
   build-osx-gcc:
-    runs-on: macos-15
+    runs-on: macos-latest
 
     name: Build Austin on macOS (gcc)
     steps:
@@ -515,6 +515,15 @@ jobs:
           pip install -r scripts/requirements-bw.txt
           
           export VERSION=$(cat src/austin.h | sed -n -E "s/^#define VERSION[ ]+\"(.+)\"/\1/p")
+
+          python scripts/build-wheel.py \
+            --version=$VERSION \
+            --platform=macosx_11_0_arm64 \
+            --files austin:src/austin
+
+          # Cross-compile the Intel binary as the release does
+          clang -Wall -O3 -Os -o src/austin src/*.c -target x86_64-apple-macos11
+          lipo -archs src/austin | grep -qx x86_64
 
           python scripts/build-wheel.py \
             --version=$VERSION \

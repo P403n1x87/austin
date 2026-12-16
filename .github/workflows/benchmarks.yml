@@ -142,7 +142,7 @@ jobs:
           retention-days: 1
 
   build-mac:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v3
         with:
@@ -314,7 +314,7 @@ jobs:
 
   benchmark-mac:
     needs: [build-mac]
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
       - uses: actions/checkout@v3
