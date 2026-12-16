@@ -66,36 +66,23 @@ def _serialize(filename, function, line, line_end, column, column_end) -> str:
     )
 
 
-def line_level(fg: AustinFlameGraph) -> AustinFlameGraph:
-    # Frames equal up to line_end and columns are equivalent (paper, §2)
-    out = AustinFlameGraph()
-    for k, v in fg.items():
-        key = ";".join(frame.rsplit(":", 3)[0] for frame in k.split(";"))
-        out[key] = out(key) + v
-    return out
-
-
 def compare(
     x: t.List[AustinFlameGraph],
     y: t.List[AustinFlameGraph],
     threshold: float,
-    margin: float,
     alpha: float,
 ) -> t.Optional[t.Tuple[float, t.List[t.Tuple[str, float]]]]:
-    """Paired Hotelling T² test on the stack shares of the runs x[i] and y[i].
+    """Paired Hotelling T² test on the stack times of the runs x[i] and y[i].
 
-    Returns the p-value and the (stack, share shift) pairs whose simultaneous
-    interval excludes 0 and whose shift exceeds the margin. See G. Tornetta,
-    "On the Algebraic Properties of Flame Graphs", §3 (arXiv:2301.08941).
+    Returns the p-value and the (stack, time shift) pairs whose simultaneous
+    interval excludes 0. See G. Tornetta, "On the Algebraic Properties of
+    Flame Graphs", §3 (arXiv:2301.08941).
     """
     n = len(x)
-    xs = [fg / (fg.norm() or 1) for fg in map(line_level, x)]
-    ys = [fg / (fg.norm() or 1) for fg in map(line_level, y)]
-
     c: t.Counter[str] = Counter()
-    for fg in chain(xs, ys):
+    for fg in chain(x, y):
         c.update(fg.supp())
-    total = sum(chain(xs, ys), AustinFlameGraph())
+    total = sum(chain(x, y), AustinFlameGraph())
 
     # The largest frequent stacks; the rest are pooled into an "other" stack,
     # which is left out. The intervals widen quickly as p approaches n.
@@ -106,15 +93,13 @@ def compare(
     if not domain:
         return None
 
-    X = np.array([a.to_list(domain) for a in xs])
-    Y = np.array([b.to_list(domain) for b in ys])
+    X = np.array([a.to_list(domain) for a in x])
+    Y = np.array([b.to_list(domain) for b in y])
     try:
         mean, _, p_value, excludes_zero = hotelling_paired_test(Y, X, p_v=alpha)
-    except np.linalg.LinAlgError:  # singular covariance, e.g. constant shares
+    except np.linalg.LinAlgError:  # singular covariance, e.g. constant times
         return None
 
-    shifts = [
-        (k, m) for k, m, e in zip(domain, mean, excludes_zero) if e and abs(m) > margin
-    ]
+    shifts = [(k, m) for k, m, e in zip(domain, mean, excludes_zero) if e]
 
     return float(p_value), sorted(shifts, key=lambda s: -abs(s[1]))

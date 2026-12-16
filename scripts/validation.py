@@ -56,7 +56,7 @@ class Scenario:
 _NOT_APPLICABLE = object()
 
 
-def validate(scenario: Scenario, runs: int, margin: float, alpha: float) -> t.Any:
+def validate(scenario: Scenario, runs: int, alpha: float) -> t.Any:
     import common
     from stats import compare
 
@@ -90,7 +90,6 @@ def validate(scenario: Scenario, runs: int, margin: float, alpha: float) -> t.An
         [base_results[i] for i in pairs],
         [dev_results[i] for i in pairs],
         threshold=len(pairs),
-        margin=margin,
         alpha=alpha,
     )
     return _NOT_APPLICABLE if result is None else result
@@ -100,7 +99,7 @@ def _shift(shifts: t.List[t.Tuple[str, float]]) -> str:
     # The largest shift, with the innermost frames that tell callers apart
     stack, delta = shifts[0]
     frames = [re.split(r"[/\\]", f)[-1] for f in stack.split(";")[-3:]]
-    return f"{delta * 100:+.2f} pp at `{';'.join(frames)}`"
+    return f"{delta / 1000:+.1f} ms at `{';'.join(frames)}`"
 
 
 def generate_markdown_report(
@@ -115,8 +114,8 @@ def generate_markdown_report(
         output += "✨ All scenarios validated successfully! ✨"
     else:
         output += "🔴 The following scenarios did not pass data validation:\n\n"
-        output += "| Scenario | p-value | Largest share shift |\n"
-        output += "|----------|---------|---------------------|\n"
+        output += "| Scenario | p-value | Largest shift |\n"
+        output += "|----------|---------|---------------|\n"
         for scenario, (p, shifts) in failures:
             output += f"| {scenario.title} | {p:.2g} | {_shift(shifts)} |\n"
 
@@ -275,7 +274,7 @@ def main(opts) -> None:
     for scenario in scenarios:
         print(f"Validating {scenario.title} ...", flush=True, file=sys.stderr, end=" ")
 
-        result = validate(scenario, opts.n, opts.margin / 100, opts.p_value)
+        result = validate(scenario, opts.n, opts.p_value)
         if result is _NOT_APPLICABLE:
             skipped.append(scenario)
             print(
@@ -284,8 +283,8 @@ def main(opts) -> None:
             )
             continue
 
-        # Fail if the T² test is significant and some stack shifts by more
-        # than the margin, with an interval that excludes 0
+        # Fail if the T² test is significant and some stack's interval
+        # excludes 0
         result_icon = "✅"
         if result[0] < opts.p_value and result[1]:
             failures.append((scenario, result))
@@ -354,15 +353,6 @@ if __name__ == "__main__":
         type=float,
         default=0.001,
         help="p-value threshold",
-    )
-
-    argp.add_argument(
-        "-m",
-        "--margin",
-        type=float,
-        default=0.5,
-        help="Smallest shift in a stack's share of the total time, in percentage "
-        "points, that counts as a difference",
     )
 
     argp.add_argument(
