@@ -33,7 +33,7 @@
 
 typedef struct {
     microseconds_t t_sampling_interval;
-    milliseconds_t timeout;
+    microseconds_t timeout;
     pid_t          attach_pid;
     char**         cmd;
     bool           where;
