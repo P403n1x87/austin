@@ -268,6 +268,46 @@ _string_layout(proc_ref_t pref, raddr_t raddr, python_v* py_v, py_str_layout_t* 
 }
 
 // ----------------------------------------------------------------------------
+// Reject characters a real str can't have (see _PyUnicode_CheckConsistency):
+// ASCII is kind 1 and below 0x80, others use the smallest kind that fits.
+static inline int
+_string_check_chars(const void* chars, ssize_t length, unsigned int kind, bool ascii) {
+    uint32_t top = 0; // OR, or maximum, of the characters
+
+    switch (kind) {
+    case 1:
+        for (ssize_t i = 0; i < length; i++)
+            top |= ((const uint8_t*)chars)[i];
+        if (ascii ? top >= 0x80 : top < 0x80)
+            goto invalid;
+        break;
+    case 2:
+        for (ssize_t i = 0; i < length; i++)
+            top |= ((const uint16_t*)chars)[i];
+        if (ascii || top < 0x100)
+            goto invalid;
+        break;
+    case 4:
+        // The upper bound needs the actual maximum.
+        for (ssize_t i = 0; i < length; i++) {
+            uint32_t c = ((const uint32_t*)chars)[i];
+            top        = c > top ? c : top;
+        }
+        if (ascii || top < 0x10000 || top > 0x10FFFF)
+            goto invalid;
+        break;
+    default: // GCOV_EXCL_START
+        goto invalid;
+    } // GCOV_EXCL_STOP
+
+    SUCCESS;
+
+invalid:
+    set_error(PYOBJECT, "Invalid str characters");
+    FAIL;
+}
+
+// ----------------------------------------------------------------------------
 // Read the str object at raddr as a newly allocated, NUL-terminated UTF-8
 // string.
 static inline char*
@@ -287,6 +327,11 @@ _string_remote(proc_ref_t pref, raddr_t raddr, python_v* py_v) {
         free(chars);
         FAIL_PTR;
     } // GCOV_EXCL_STOP
+
+    if (fail(_string_check_chars(chars, layout.length, layout.kind, layout.ascii))) {
+        free(chars);
+        FAIL_PTR;
+    }
 
     // ASCII characters are already UTF-8.
     if (layout.ascii) {

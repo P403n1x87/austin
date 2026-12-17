@@ -20,6 +20,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import json
 import re
 from functools import partial
 from pathlib import Path
@@ -183,24 +184,24 @@ def test_where_asyncio_waiter_futures(py):
     shield() and as_completed() wrap record a Future as their waiter rather
     than the task awaiting it, which made them vanish from the tree."""
     with run_python_when_ready(py, target("target_asyncio_futures.py")) as p:
+        # Each task's waiter; the unnamed main task shows as Task-<n>.
         expected = {
-            "shielder": "<unnamed>",  # gather()
-            "collector": "<unnamed>",  # gather()
+            "shielder": r"Task-\d+",  # gather()
+            "collector": r"Task-\d+",  # gather()
             "shielded": "shielder",  # shield()
             "completing-0": "collector",  # as_completed()
             "completing-1": "collector",  # as_completed()
         }
-        result = retry_where(
-            p.pid,
-            lambda out: all(
-                _task_parents(out).get(t) == w for t, w in expected.items()
-            ),
-        )
-        assert result.returncode == 0
 
-        parents = _task_parents(result.stdout)
-        for task, waiter in expected.items():
-            assert parents.get(task) == waiter, result.stdout
+        def nested(out):
+            parents = _task_parents(out)
+            return all(
+                re.fullmatch(w, parents.get(t) or "") for t, w in expected.items()
+            )
+
+        result = retry_where(p.pid, nested)
+        assert result.returncode == 0
+        assert nested(result.stdout), result.stdout
 
 
 @flaky
@@ -999,6 +1000,61 @@ def test_asyncio_task_list_walk_cut_short(py, save_mojo):
         f"Expected the keeper task under a single id; got {sorted(keeper_ids)} "
         "-- tasks beyond a cut-short list walk are being evicted"
     )
+
+
+@allpythons()
+def test_asyncio_unnamed_task_names(py, save_mojo, tmp_path: Path):
+    """Unnamed tasks, whose name is an int counter until get_name(), are
+    reported as Task-<n>, as asyncio names them."""
+    names_file = tmp_path / "names.json"
+    result = austin(
+        "-i",
+        "1ms",
+        *python(py),
+        target("target_asyncio_unnamed.py"),
+        "-",
+        str(names_file),
+    )
+    save_mojo(result.stdout)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+    expected = json.loads(names_file.read_text())
+    assert expected["named_delta"] == "delta"
+    for name in expected.values():
+        assert name == "delta" or re.fullmatch(r"Task-\d+", name), expected
+
+    reported: dict = {}
+    for block in _iter_task_stack_blocks(_raw_mojo(result)):
+        for coro in expected:
+            if coro in block.scopes:
+                reported.setdefault(coro, set()).add(block.name)
+
+    assert reported == {coro: {name} for coro, name in expected.items()}
+
+
+@requires_sudo
+@allpythons()
+def test_where_asyncio_unnamed_task_names(py):
+    """Unnamed tasks show up in -w/--where as Task-<n>."""
+    with run_python_when_ready(py, target("target_asyncio_unnamed.py")) as p:
+
+        def names(out):
+            parents = _task_parents(out)
+            return sorted(
+                int(n.removeprefix("Task-"))
+                for n in parents
+                if re.fullmatch(r"Task-\d+", n)
+            )
+
+        def unnamed(out):
+            n = names(out)
+            # The main task, then the three unnamed ones.
+            return len(n) == 4 and n == list(range(n[0], n[0] + 4))
+
+        result = retry_where(p.pid, lambda out: unnamed(out) and "delta" in out)
+        assert result.returncode == 0
+        assert unnamed(result.stdout), result.stdout
+        assert "delta" in _task_parents(result.stdout), result.stdout
 
 
 @allpythons()
