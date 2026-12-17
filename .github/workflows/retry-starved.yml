@@ -1,0 +1,52 @@
+name: Retry starved jobs
+
+# Hosted runners sometimes never pick up a job ("not acquired by Runner"),
+# notably macOS arm64. Rerun such runs a few times.
+
+on:
+  workflow_run:
+    workflows: [Tests, Data Validation, Benchmarks]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event.workflow_run.conclusion != 'success'
+      && github.event.workflow_run.run_attempt < 4
+    steps:
+      - name: Rerun if starved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          # Skip runs superseded by a newer push.
+          latest=$(gh run list --workflow "$WORKFLOW_ID" --branch "$BRANCH" -L 1 --json databaseId --jq '.[0].databaseId')
+          if [ "$latest" != "$RUN_ID" ]; then
+            echo "Run $RUN_ID superseded by $latest"
+            exit 0
+          fi
+
+          starved=0
+          for job in $(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --paginate \
+                --jq '.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0) | .id'); do
+            if gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message' \
+                | grep -q "not acquired by Runner"; then
+              starved=$((starved + 1))
+            fi
+          done
+
+          if [ "$starved" -eq 0 ]; then
+            echo "No starved jobs"
+            exit 0
+          fi
+
+          echo "Rerunning $starved starved job(s) in run $RUN_ID"
+          gh run rerun "$RUN_ID" --failed
