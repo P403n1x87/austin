@@ -183,8 +183,7 @@ _string_layout(proc_ref_t pref, raddr_t raddr, python_v* py_v, py_str_layout_t* 
         if (fail(copy_memory(pref, raddr + py_v->py_unicode.o_length, sizeof(hdr), hdr))) // GCOV_EXCL_LINE
             FAIL;                                                                         // GCOV_EXCL_LINE
 
-        layout->length      = *(ssize_t*)(hdr);
-        uint32_t state_word = *(uint32_t*)(hdr + sizeof(ssize_t) + sizeof(Py_hash_t));
+        layout->length = *(ssize_t*)(hdr);
 
         if (py_v->py_unicode.ft_interned_byte) {
             // 3.14+ free-threaded: interned is a full unsigned char at byte +0
@@ -207,9 +206,17 @@ _string_layout(proc_ref_t pref, raddr_t raddr, python_v* py_v, py_str_layout_t* 
             layout->ascii = (bits >> 4) & 1;
         } else {
             // GIL builds and 3.13 free-threaded: classic 2-bit interned bitfield.
+            uint32_t state_word = *(uint32_t*)(hdr + sizeof(ssize_t) + sizeof(Py_hash_t));
+
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+            layout->kind  = (state_word >> 27) & 7;
+            compact       = (state_word >> 26) & 1;
+            layout->ascii = (state_word >> 25) & 1;
+#else
             layout->kind  = (state_word >> 2) & 7;
             compact       = (state_word >> 5) & 1;
             layout->ascii = (state_word >> 6) & 1;
+#endif
         }
 
         // PyCompactUnicodeObject adds utf8_length and utf8 to PyASCIIObject.
