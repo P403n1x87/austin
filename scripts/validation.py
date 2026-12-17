@@ -35,37 +35,45 @@ class Scenario:
     variant: str
     args: tuple[str, ...]
 
-    def run(self, austin, n: int = 10):
+    def run(self, austin, i: int):
         from stats import AustinFlameGraph
 
-        results = []
-        for i in range(n):
-            try:
-                data = austin(*self.args, convert=False).stdout
-                if data:
-                    results.append(
-                        AustinFlameGraph.from_mojo(
-                            tee(data, f"{self.title}-{austin.version}-{i}")
-                        )
-                    )
-            except Exception as e:
-                print(
-                    f"WARNING: run {i} of scenario {self.title!r} with {austin} "
-                    f"failed: {e}",
-                    file=sys.stderr,
+        try:
+            data = austin(*self.args, convert=False).stdout
+            if data:
+                return AustinFlameGraph.from_mojo(
+                    tee(data, f"{self.title}-{austin.version}-{i}")
                 )
-        return results
+        except Exception as e:
+            print(
+                f"WARNING: run {i} of scenario {self.title!r} with {austin} "
+                f"failed: {e}",
+                file=sys.stderr,
+            )
+        return None
 
 
 _NOT_APPLICABLE = object()
 
 
-def validate(scenario: Scenario, runs: int = 10) -> t.Union[float, object]:
+def validate(scenario: Scenario, runs: int, alpha: float) -> t.Any:
     import common
     from stats import compare
 
-    base_results = scenario.run(common.get_base(variant_name=scenario.variant), runs)
-    dev_results = scenario.run(common.get_dev(variant_name=scenario.variant), runs)
+    builds = (
+        common.get_base(variant_name=scenario.variant),
+        common.get_dev(variant_name=scenario.variant),
+    )
+
+    # Run the builds in ABBA order, so that drift on the runner cancels out
+    # when the i-th runs are compared in pairs.
+    base_results: t.Dict[int, t.Any] = {}
+    dev_results: t.Dict[int, t.Any] = {}
+    for i in range(runs):
+        for b in (0, 1) if i % 2 == 0 else (1, 0):
+            fg = scenario.run(builds[b], i)
+            if fg is not None:
+                (base_results, dev_results)[b][i] = fg
 
     if not base_results:
         # We might be testing a new feature that is not available from the base
@@ -73,14 +81,30 @@ def validate(scenario: Scenario, runs: int = 10) -> t.Union[float, object]:
         # are available as artifacts for manual validation.
         return _NOT_APPLICABLE
 
-    # threshold=runs keeps only the stacks that are present in all runs
-    p = compare(x=base_results, y=dev_results, threshold=runs)
-    return _NOT_APPLICABLE if p is None else p
+    pairs = sorted(set(base_results) & set(dev_results))
+    if len(pairs) < 2:
+        return 0.0, [("no paired runs", float("nan"))]
+
+    # Keep the stacks that show up in at least half of the runs
+    result = compare(
+        [base_results[i] for i in pairs],
+        [dev_results[i] for i in pairs],
+        threshold=len(pairs),
+        alpha=alpha,
+    )
+    return _NOT_APPLICABLE if result is None else result
+
+
+def _shift(shifts: t.List[t.Tuple[str, float]]) -> str:
+    # The largest shift, with the innermost frames that tell callers apart
+    stack, delta = shifts[0]
+    frames = [re.split(r"[/\\]", f)[-1] for f in stack.split(";")[-3:]]
+    return f"{delta / 1000:+.1f} ms at `{';'.join(frames)}`"
 
 
 def generate_markdown_report(
     python_version: str,
-    failures: t.List[t.Tuple[Scenario, float]],
+    failures: t.List[t.Tuple[Scenario, t.Any]],
     skipped: t.List[Scenario],
     path: Path,
 ) -> None:
@@ -90,10 +114,10 @@ def generate_markdown_report(
         output += "✨ All scenarios validated successfully! ✨"
     else:
         output += "🔴 The following scenarios did not pass data validation:\n\n"
-        output += "| Scenario | p-value |\n"
-        output += "|----------|---------|\n"
-        for scenario, p in failures:
-            output += f"| {scenario.title} | {p:.2%} |\n"
+        output += "| Scenario | p-value | Largest shift |\n"
+        output += "|----------|---------|---------------|\n"
+        for scenario, (p, shifts) in failures:
+            output += f"| {scenario.title} | {p:.2g} | {_shift(shifts)} |\n"
 
     if skipped:
         output += (
@@ -231,16 +255,27 @@ def main(opts) -> None:
 
     print("# Austin Data Validation\n")
 
-    failures: t.List[t.Tuple[Scenario, float]] = []
+    failures: t.List[t.Tuple[Scenario, t.Any]] = []
     skipped: t.List[Scenario] = []
-    for scenario in scenarios:
-        if opts.k is not None and not opts.k.search(scenario.title):
-            continue
+    scenarios = [s for s in scenarios if opts.k is None or opts.k.search(s.title)]
 
+    # One discarded run of each build, so that the first pair has warm caches
+    if scenarios:
+        import common
+
+        for get in (common.get_base, common.get_dev):
+            try:
+                get(variant_name=scenarios[0].variant)(
+                    *scenarios[0].args, convert=False
+                )
+            except Exception:
+                pass
+
+    for scenario in scenarios:
         print(f"Validating {scenario.title} ...", flush=True, file=sys.stderr, end=" ")
 
-        p = validate(scenario, runs=opts.n)
-        if p is _NOT_APPLICABLE:
+        result = validate(scenario, opts.n, opts.p_value)
+        if result is _NOT_APPLICABLE:
             skipped.append(scenario)
             print(
                 "⚪ (not applicable — no data to compare; PR profiles collected)",
@@ -248,9 +283,11 @@ def main(opts) -> None:
             )
             continue
 
+        # Fail if the T² test is significant and some stack's interval
+        # excludes 0
         result_icon = "✅"
-        if p < opts.p_value:
-            failures.append((scenario, p))
+        if result[0] < opts.p_value and result[1]:
+            failures.append((scenario, result))
             result_icon = "❌"
 
         print(result_icon, file=sys.stderr)
@@ -261,8 +298,8 @@ def main(opts) -> None:
     if failures:
         print("💥 The following scenarios failed to validate:\n")
 
-        for scenario, p in failures:
-            print(f"- {scenario.title} [{p:.2%}]")
+        for scenario, (p, shifts) in failures:
+            print(f"- {scenario.title} [p={p:.2g}, {_shift(shifts)}]")
 
         exit(1)
 

@@ -7,6 +7,8 @@ on:
       - .github/actions/setup-libunwind/action.yml
       - .github/actions/collect-crashes/action.yml
       - scripts/requirements-val.txt
+      - scripts/common.py
+      - scripts/stats.py
       - scripts/validation.py
       - src/**
       - configure.ac
