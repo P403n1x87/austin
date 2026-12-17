@@ -230,6 +230,7 @@ jobs:
   test-coverage:
     runs-on: ubuntu-24.04
     needs: build-coverage
+    if: ${{ !cancelled() && needs.build-coverage.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -323,6 +324,7 @@ jobs:
   test-coverage-aarch64:
     runs-on: ubuntu-24.04-arm
     needs: build-coverage-aarch64
+    if: ${{ !cancelled() && needs.build-coverage-aarch64.result == 'success' }}
     name: Code coverage (native, aarch64)
     env:
       AUSTIN_TESTS_PYTHON_VERSIONS: "3.12"
