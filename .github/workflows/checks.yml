@@ -52,8 +52,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Check docs
     steps:
       - uses: actions/checkout@v3
@@ -85,8 +85,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Static code analysis (Linux)
     env:
       cppcheck-version: 2.10.3
@@ -107,8 +107,8 @@ jobs:
     runs-on: macos-latest
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     steps:
       - uses: actions/checkout@v3
       
@@ -122,8 +122,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Codespell
     steps:
       - uses: actions/checkout@v3
@@ -142,8 +142,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Formatting (sources)
     steps:
       - uses: actions/checkout@v3
@@ -158,8 +158,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped') }}
     name: Formatting (tests)
     steps:
       - uses: actions/checkout@v3
@@ -178,8 +178,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped') }}
     name: Linting (tests)
     steps:
       - uses: actions/checkout@v3
@@ -198,8 +198,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Code coverage (build)
     steps:
       - uses: actions/checkout@v3
@@ -295,8 +295,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Code coverage (build, aarch64)
     steps:
       - uses: actions/checkout@v3
@@ -413,8 +413,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.cog == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.cog == 'true' || needs.changes.result == 'skipped') }}
     name: Check cog output
     steps:
       - uses: actions/checkout@v3

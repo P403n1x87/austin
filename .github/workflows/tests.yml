@@ -151,8 +151,8 @@ jobs:
             runs-on: ubuntu-24.04-arm
     runs-on: ${{ matrix.runs-on }}
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled() && needs.build-linux.result == 'success' && needs.build-linux-musl.result == 'success'
+      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped') }}
 
     needs: [changes, build-linux, build-linux-musl]
 
@@ -296,8 +296,8 @@ jobs:
             musl-platform: musllinux_1_1_aarch64
     runs-on: ${{ matrix.runs-on }}
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.wheel-scripts == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled() && needs.build-linux.result == 'success' && needs.build-linux-musl.result == 'success'
+      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.wheel-scripts == 'true' || needs.changes.result == 'skipped') }}
 
     needs: [changes, build-linux, build-linux-musl]
 
@@ -378,8 +378,8 @@ jobs:
   tests-osx:
     runs-on: macos-latest
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled() && needs.build-osx-gcc.result == 'success' && needs.build-osx-clang.result == 'success'
+      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped') }}
 
     needs: [changes, build-osx-gcc, build-osx-clang]
 
@@ -494,8 +494,8 @@ jobs:
   wheels-osx:
     runs-on: macos-latest
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.wheel-scripts == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled() && needs.build-osx-gcc.result == 'success' && needs.build-osx-clang.result == 'success'
+      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.wheel-scripts == 'true' || needs.changes.result == 'skipped') }}
 
     needs: [changes, build-osx-gcc, build-osx-clang]
 
@@ -554,8 +554,8 @@ jobs:
   tests-win:
     runs-on: windows-latest
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled() && needs.build-win.result == 'success'
+      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped') }}
 
     needs: [changes, build-win]
 
@@ -655,8 +655,8 @@ jobs:
   wheels-win:
     runs-on: windows-latest
     if: >-
-      !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.wheel-scripts == 'true' || needs.changes.result == 'skipped')
+      ${{ !cancelled() && needs.build-win.result == 'success'
+      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.wheel-scripts == 'true' || needs.changes.result == 'skipped') }}
 
     needs: [changes, build-win]
 
