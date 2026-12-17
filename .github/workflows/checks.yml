@@ -51,7 +51,9 @@ jobs:
   check-manpage:
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Check docs
     steps:
       - uses: actions/checkout@v3
@@ -82,7 +84,9 @@ jobs:
   cppcheck-linux:
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Static code analysis (Linux)
     env:
       cppcheck-version: 2.10.3
@@ -102,7 +106,9 @@ jobs:
     name: Static code analysis (macOS)
     runs-on: macos-latest
     needs: changes
-    if: needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     steps:
       - uses: actions/checkout@v3
       
@@ -115,7 +121,9 @@ jobs:
   codespell:
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Codespell
     steps:
       - uses: actions/checkout@v3
@@ -133,7 +141,9 @@ jobs:
   formatting-sources:
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Formatting (sources)
     steps:
       - uses: actions/checkout@v3
@@ -147,7 +157,9 @@ jobs:
   formatting-tests:
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped') }}
     name: Formatting (tests)
     steps:
       - uses: actions/checkout@v3
@@ -165,7 +177,9 @@ jobs:
   linting-tests:
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.tests == 'true' || needs.changes.result == 'skipped') }}
     name: Linting (tests)
     steps:
       - uses: actions/checkout@v3
@@ -183,7 +197,9 @@ jobs:
   build-coverage:
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Code coverage (build)
     steps:
       - uses: actions/checkout@v3
@@ -278,7 +294,9 @@ jobs:
   build-coverage-aarch64:
     runs-on: ubuntu-24.04-arm
     needs: changes
-    if: needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.result == 'skipped') }}
     name: Code coverage (build, aarch64)
     steps:
       - uses: actions/checkout@v3
@@ -394,7 +412,9 @@ jobs:
   check-cog:
     runs-on: ubuntu-24.04
     needs: changes
-    if: needs.changes.outputs.src == 'true' || needs.changes.outputs.cog == 'true' || needs.changes.result == 'skipped'
+    if: >-
+      ${{ !cancelled()
+      && (needs.changes.outputs.src == 'true' || needs.changes.outputs.cog == 'true' || needs.changes.result == 'skipped') }}
     name: Check cog output
     steps:
       - uses: actions/checkout@v3
