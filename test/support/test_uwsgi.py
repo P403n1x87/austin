@@ -53,12 +53,24 @@ def uwsgi(app="app.py", port=9090, args=[], env=None):
         try:
             yield uw
         finally:
+            # Collect the workers before killing the master orphans them.
+            try:
+                procs = psutil.Process(pid).children(recursive=True)
+            except psutil.NoSuchProcess:
+                procs = []
             uw.kill()
-            # Sledgehammer
-            for proc in psutil.process_iter():
-                if "uwsgi" in proc.name():
+            for proc in procs:
+                try:
                     proc.terminate()
-                    proc.wait()
+                except psutil.NoSuchProcess:
+                    pass
+            # An orphan nobody reaps stays a zombie, so don't wait forever.
+            _, alive = psutil.wait_procs(procs, timeout=10)
+            for proc in alive:
+                try:
+                    proc.kill()
+                except psutil.NoSuchProcess:
+                    pass
 
 
 @contextmanager
