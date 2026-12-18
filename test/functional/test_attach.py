@@ -24,8 +24,6 @@ import os
 import platform
 import signal
 import sys
-import time
-from collections import Counter
 from shutil import rmtree
 from test.utils import allpythons
 from test.utils import austin
@@ -131,23 +129,23 @@ def test_where_multiple_times(py):
 @pytest.mark.xfail(platform.system() == "Windows", reason="Does not pass in Windows CI")
 @allpythons()
 def test_where_multiprocess(py):
+    def count(result, word):
+        return sum(1 for line in result.stdout.splitlines() if word in line)
+
     with run_python(py, target("target_mp.py")) as p:
-        end = time.time() + 60
-        while p.returncode is None and time.time() < end:
-            sleep(0.2)
-            result = austin("-Cw", str(p.pid))
-            assert result.returncode == 0
-
-            lines = Counter(result.stdout.splitlines())
-
-            if sum(c for line, c in lines.items() if "Process" in line) >= 3:
-                break
-        else:
-            raise AssertionError("expected number of processes")
-
-        assert sum(c for line, c in lines.items() if "fact" in line) == 2
-        (join_line,) = (line for line in lines if "join" in line)
-        assert lines[join_line] == 1
+        # The children show up before they reach fact, so wait for the
+        # stacks we expect rather than for the processes alone.
+        result = retry_until(
+            lambda: austin("-Cw", str(p.pid)),
+            lambda r: count(r, "Process") >= 3
+            and count(r, "fact") == 2
+            and count(r, "join") == 1,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stdout
+        assert count(result, "Process") >= 3, result.stdout
+        assert count(result, "fact") == 2, result.stdout
+        assert count(result, "join") == 1, result.stdout
 
 
 @pytest.mark.xfail(reason="Fails in CI with some Python versions")
