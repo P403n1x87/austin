@@ -264,7 +264,8 @@ jobs:
         run: |
           ulimit -c unlimited
           echo "core.%p" | sudo tee /proc/sys/kernel/core_pattern
-          sudo -E env PATH="$PATH" .venv/bin/pytest -n 0 -sv test/support
+          # SIGINT makes pytest print where a hang is stuck
+          sudo -E env PATH="$PATH" timeout -s INT 900 .venv/bin/pytest -n 0 -sv test/support
         if: always()
 
       - name: Collect native test profiles
