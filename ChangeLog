@@ -20,6 +20,13 @@
   Bugfix: fixed unnamed asyncio tasks being reported with no name or a garbled
   one.
 
+  Bugfix: fixed the parsing of numeric command-line arguments on big-endian
+  and 32-bit architectures, which could cause valid PIDs to be rejected (e.g.
+  on s390x).
+
+  Bugfix: the --timeout/-t option now accepts values in milliseconds with the
+  ms unit, as documented.
+
 
 2026-10-27 v4.1.0
 
